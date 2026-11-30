@@ -28,6 +28,8 @@ import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -43,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.data.ai.GeminiChatService
 import com.example.ui.AaZarDashboardState
 import com.example.ui.components.EmergencyStopButton
 import com.example.ui.components.StatusPill
@@ -62,6 +65,7 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsPrivacyScreen(
     state: AaZarDashboardState,
+    onSelectGeminiModel: (String) -> Unit,
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
@@ -129,6 +133,51 @@ fun SettingsPrivacyScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = AaZarTextSecondary
                     )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Bevorzugtes kostenloses Gemini-Modell",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = AaZarTextPrimary
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val primarySelected = state.settings.preferredGeminiModel == GeminiChatService.PRIMARY_MODEL
+                            val liteSelected = state.settings.preferredGeminiModel == GeminiChatService.FALLBACK_MODEL
+                            FilterChip(
+                                selected = primarySelected,
+                                onClick = { onSelectGeminiModel(GeminiChatService.PRIMARY_MODEL) },
+                                label = { Text("3.8-flash (Standard)") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AaZarBlueContainer,
+                                    selectedLabelColor = AaZarBlueBright
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("model_chip_flash")
+                            )
+                            FilterChip(
+                                selected = liteSelected,
+                                onClick = { onSelectGeminiModel(GeminiChatService.FALLBACK_MODEL) },
+                                label = { Text("3.5-flash-lite (Ausweich)") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AaZarBlueContainer,
+                                    selectedLabelColor = AaZarCyanAccent
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("model_chip_lite")
+                            )
+                        }
+                        Text(
+                            text = "Beide Modelle nutzen das kostenlose Free-Tier (keine Abrechnung). Bei Tageslimit oder Überlastung wechselt aaZar automatisch auf ${GeminiChatService.FALLBACK_MODEL}.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AaZarTextSecondary
+                        )
+                    }
                 }
             }
 

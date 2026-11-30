@@ -81,6 +81,8 @@ interface AiRepository {
 
     fun setAppCheckActive(active: Boolean)
 
+    fun setPreferredModel(modelName: String)
+
     fun streamChat(
         history: List<ChatTurn>,
         userMessage: String

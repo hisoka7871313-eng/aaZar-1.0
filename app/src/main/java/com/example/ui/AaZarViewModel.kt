@@ -40,6 +40,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -222,8 +224,27 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
+        observePreferredModel()
         observeOverlayEvents()
         observeWakeWordCommands()
+    }
+
+    private fun observePreferredModel() {
+        viewModelScope.launch {
+            preferencesRepository.settings
+                .map { it.preferredGeminiModel }
+                .distinctUntilChanged()
+                .collectLatest { modelName ->
+                    aiRepository.setPreferredModel(modelName)
+                }
+        }
+    }
+
+    fun setPreferredGeminiModel(modelName: String) {
+        aiRepository.setPreferredModel(modelName)
+        viewModelScope.launch {
+            preferencesRepository.setPreferredGeminiModel(modelName)
+        }
     }
 
     fun setAppCheckActive(active: Boolean) {

@@ -3,6 +3,7 @@ package com.example.data.ai
 import android.graphics.Bitmap
 import android.util.Log
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.Schema
@@ -11,13 +12,16 @@ import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "GeminiChatService"
-private const val GEMINI_MODEL = "gemini-3.8-flash"
 private const val AI_TIMEOUT_MS = 45_000L
 
 data class ChatTurn(
@@ -27,22 +31,25 @@ data class ChatTurn(
 
 /**
  * Dedicated Kotlin service for Gemini requests via Firebase AI Logic (no client API key needed).
- * Uses gemini-3.8-flash (free-tier compatible, no billing required).
+ * Uses free-tier models (gemini-3.8-flash with automatic fallback to gemini-3.5-flash-lite).
  */
 class GeminiChatService {
+
+    @Volatile
+    private var preferredModel: String = PRIMARY_MODEL
+
+    private val _activeModelName = MutableStateFlow(PRIMARY_MODEL)
+    val activeModelName: StateFlow<String> = _activeModelName.asStateFlow()
+
+    private val chatModels = ConcurrentHashMap<String, GenerativeModel>()
+    private val commandModels = ConcurrentHashMap<String, GenerativeModel>()
+    private val screenModels = ConcurrentHashMap<String, GenerativeModel>()
 
     private val systemPrompt = """
         Du bist aaZar (ausgesprochen „asa“), ein hilfreicher, präziser persönlicher Android-Handyassistent.
         Antworte standardmäßig auf Deutsch, freundlich, klar und kompakt.
         Wichtige Sicherheitsregel: Führe niemals sensible Aktionen (Nachrichten senden, Käufe/Zahlungen, Daten löschen, wichtige Systemeinstellungen ändern, Sicherheitsdialoge bestätigen) stillschweigend aus – markiere sie immer als bestätigungspflichtig.
     """.trimIndent()
-
-    private val chatModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GEMINI_MODEL,
-            systemInstruction = content { text(systemPrompt) }
-        )
-    }
 
     private val commandSchema = Schema.obj(
         properties = mapOf(
@@ -91,22 +98,6 @@ class GeminiChatService {
         optionalProperties = listOf("target", "sensitivityReason")
     )
 
-    private val commandModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GEMINI_MODEL,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = commandSchema
-            },
-            systemInstruction = content {
-                text(
-                    "$systemPrompt\nOrdne Nutzerbefehle genau einem actionType zu. " +
-                        "Bei allgemeinen Fragen wähle ANSWER_ONLY."
-                )
-            }
-        )
-    }
-
     private val screenSchema = Schema.obj(
         properties = mapOf(
             "contextSummary" to Schema.string(
@@ -144,20 +135,61 @@ class GeminiChatService {
         )
     )
 
-    private val screenModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = GEMINI_MODEL,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = screenSchema
-            },
-            systemInstruction = content {
-                text(
-                    "$systemPrompt\nAnalysiere nur den freiwillig geteilten Bildschirmkontext. " +
-                        "Schlage konkrete nächste Bedienschritte vor und markiere wichtige oder riskante Aktionen mit isSensitive=true."
-                )
-            }
-        )
+    fun setPreferredModel(modelName: String) {
+        val valid = if (modelName in SUPPORTED_FREE_MODELS) modelName else PRIMARY_MODEL
+        preferredModel = valid
+        _activeModelName.value = valid
+    }
+
+    private fun getChatModel(modelName: String): GenerativeModel {
+        return chatModels.getOrPut(modelName) {
+            Firebase.ai.generativeModel(
+                modelName = modelName,
+                systemInstruction = content { text(systemPrompt) }
+            )
+        }
+    }
+
+    private fun getCommandModel(modelName: String): GenerativeModel {
+        return commandModels.getOrPut(modelName) {
+            Firebase.ai.generativeModel(
+                modelName = modelName,
+                generationConfig = generationConfig {
+                    responseMimeType = "application/json"
+                    responseSchema = commandSchema
+                },
+                systemInstruction = content {
+                    text(
+                        "$systemPrompt\nOrdne Nutzerbefehle genau einem actionType zu. " +
+                            "Bei allgemeinen Fragen wähle ANSWER_ONLY."
+                    )
+                }
+            )
+        }
+    }
+
+    private fun getScreenModel(modelName: String): GenerativeModel {
+        return screenModels.getOrPut(modelName) {
+            Firebase.ai.generativeModel(
+                modelName = modelName,
+                generationConfig = generationConfig {
+                    responseMimeType = "application/json"
+                    responseSchema = screenSchema
+                },
+                systemInstruction = content {
+                    text(
+                        "$systemPrompt\nAnalysiere nur den freiwillig geteilten Bildschirmkontext. " +
+                            "Schlage konkrete nächste Bedienschritte vor und markiere wichtige oder riskante Aktionen mit isSensitive=true."
+                    )
+                }
+            )
+        }
+    }
+
+    private fun orderedCandidates(): List<String> {
+        val first = preferredModel
+        val second = if (first == PRIMARY_MODEL) FALLBACK_MODEL else PRIMARY_MODEL
+        return listOf(first, second).distinct()
     }
 
     fun streamChat(
@@ -169,30 +201,47 @@ class GeminiChatService {
                 text(turn.text)
             }
         }
-        val chat = chatModel.startChat(history = sdkHistory)
-        val accumulated = StringBuilder()
-        try {
-            withTimeout(AI_TIMEOUT_MS) {
-                chat.sendMessageStream(userMessage).collect { chunk ->
-                    val piece = chunk.text.orEmpty()
-                    if (piece.isNotEmpty()) {
-                        accumulated.append(piece)
-                        emit(accumulated.toString())
+        val candidates = orderedCandidates()
+        var lastException: Exception? = null
+
+        for ((index, modelName) in candidates.withIndex()) {
+            val accumulated = StringBuilder()
+            try {
+                _activeModelName.value = modelName
+                val chat = getChatModel(modelName).startChat(history = sdkHistory)
+                withTimeout(AI_TIMEOUT_MS) {
+                    chat.sendMessageStream(userMessage).collect { chunk ->
+                        val piece = chunk.text.orEmpty()
+                        if (piece.isNotEmpty()) {
+                            accumulated.append(piece)
+                            emit(accumulated.toString())
+                        }
                     }
                 }
+                if (accumulated.isBlank()) {
+                    throw IllegalStateException("Gemini hat eine leere Antwort zurückgegeben.")
+                }
+                return@flow
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "Chat request timed out on $modelName", e)
+                lastException = IllegalStateException("Zeitüberschreitung nach 45 Sekunden. Bitte erneut versuchen.")
+                if (index == candidates.lastIndex) throw lastException
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Gemini chat failed on $modelName", e)
+                lastException = e
+                val canFallback = index < candidates.lastIndex &&
+                    accumulated.isEmpty() &&
+                    isQuotaOrHighDemandError(e)
+                if (!canFallback) {
+                    throw e
+                }
+                Log.w(TAG, "Switching from $modelName to fallback model ${candidates[index + 1]}")
             }
-            if (accumulated.isBlank()) {
-                throw IllegalStateException("Gemini hat eine leere Antwort zurückgegeben.")
-            }
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Chat request timed out", e)
-            throw IllegalStateException("Zeitüberschreitung nach 45 Sekunden. Bitte erneut versuchen.")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Gemini chat failed", e)
-            throw e
         }
+
+        throw lastException ?: IllegalStateException("Gemini-Anfrage fehlgeschlagen.")
     }
 
     suspend fun interpretCommand(
@@ -206,18 +255,9 @@ class GeminiChatService {
             }
         }
 
-        val rawJson = try {
-            withTimeout(AI_TIMEOUT_MS) {
-                commandModel.generateContent(prompt).text
-            } ?: throw IllegalStateException("Gemini hat keine Antwort zurückgegeben.")
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Command interpretation timed out", e)
-            throw IllegalStateException("Gemini-Anfrage hat nach 45 Sekunden nicht geantwortet.")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Gemini interpretCommand failed", e)
-            throw e
+        val (usedModel, rawJson) = executeWithModelFallback { modelName ->
+            getCommandModel(modelName).generateContent(prompt).text
+                ?: throw IllegalStateException("Gemini hat keine Antwort zurückgegeben.")
         }
 
         val json = JSONObject(rawJson)
@@ -251,7 +291,7 @@ class GeminiChatService {
                 null
             },
             isPlaceholder = false,
-            firebaseNotice = "Verbunden mit Gemini ($GEMINI_MODEL) über Firebase AI Logic & App Check."
+            firebaseNotice = "Verbunden mit Gemini ($usedModel) über Firebase AI Logic & App Check."
         )
     }
 
@@ -275,25 +315,15 @@ class GeminiChatService {
             }
         }
 
-        val rawJson = try {
-            withTimeout(AI_TIMEOUT_MS) {
-                screenModel.generateContent(
-                    content {
-                        if (scaledBitmap != null) {
-                            image(scaledBitmap)
-                        }
-                        text(promptText)
+        val (usedModel, rawJson) = executeWithModelFallback { modelName ->
+            getScreenModel(modelName).generateContent(
+                content {
+                    if (scaledBitmap != null) {
+                        image(scaledBitmap)
                     }
-                ).text
-            } ?: throw IllegalStateException("Gemini hat keine Bildschirmanalyse zurückgegeben.")
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Screen analysis timed out", e)
-            throw IllegalStateException("Bildschirmanalyse nach 45 Sekunden abgebrochen.")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Gemini analyzeScreenContext failed", e)
-            throw e
+                    text(promptText)
+                }
+            ).text ?: throw IllegalStateException("Gemini hat keine Bildschirmanalyse zurückgegeben.")
         }
 
         val json = JSONObject(rawJson)
@@ -326,7 +356,6 @@ class GeminiChatService {
                             title = title,
                             description = desc,
                             action = action,
-                            // Enforce confirmation before executing screen-suggested actions
                             isSensitive = isSensitive || action is AssistantAction.ClickNodeByText
                         )
                     )
@@ -338,8 +367,65 @@ class GeminiChatService {
             contextSummary = summary,
             suggestions = suggestions,
             isPlaceholder = false,
-            firebaseNotice = "Multimodale Analyse durch Gemini ($GEMINI_MODEL) über Firebase AI Logic."
+            firebaseNotice = "Multimodale Analyse durch Gemini ($usedModel) über Firebase AI Logic."
         )
+    }
+
+    private suspend fun <T> executeWithModelFallback(block: suspend (String) -> T): Pair<String, T> {
+        val candidates = orderedCandidates()
+        var lastError: Exception? = null
+
+        for ((index, modelName) in candidates.withIndex()) {
+            try {
+                _activeModelName.value = modelName
+                val result = withTimeout(AI_TIMEOUT_MS) {
+                    block(modelName)
+                }
+                return modelName to result
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "Gemini request timed out on $modelName", e)
+                lastError = IllegalStateException("Gemini-Anfrage hat nach 45 Sekunden nicht geantwortet.")
+                if (index == candidates.lastIndex) throw lastError
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Gemini request failed on $modelName", e)
+                lastError = e
+                val canFallback = index < candidates.lastIndex && isQuotaOrHighDemandError(e)
+                if (!canFallback) {
+                    throw e
+                }
+                Log.w(TAG, "Switching from $modelName to fallback model ${candidates[index + 1]}")
+            }
+        }
+
+        throw lastError ?: IllegalStateException("Gemini-Anfrage fehlgeschlagen.")
+    }
+
+    private fun isQuotaOrHighDemandError(error: Throwable): Boolean {
+        var current: Throwable? = error
+        while (current != null) {
+            val combined = "${current::class.java.simpleName} ${current.message.orEmpty()}"
+                .lowercase(Locale.ROOT)
+            if (listOf(
+                    "quota",
+                    "rate",
+                    "429",
+                    "exceeded",
+                    "resource_exhausted",
+                    "high demand",
+                    "overloaded",
+                    "503",
+                    "unavailable",
+                    "busy",
+                    "try again later"
+                ).any { combined.contains(it) }
+            ) {
+                return true
+            }
+            current = current.cause
+        }
+        return false
     }
 
     private fun mapCommandAction(
@@ -396,6 +482,9 @@ class GeminiChatService {
     }
 
     companion object {
-        const val MODEL_NAME = GEMINI_MODEL
+        const val PRIMARY_MODEL = "gemini-3.8-flash"
+        const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
+        const val MODEL_NAME = PRIMARY_MODEL
+        val SUPPORTED_FREE_MODELS = listOf(PRIMARY_MODEL, FALLBACK_MODEL)
     }
 }

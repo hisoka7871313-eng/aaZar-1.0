@@ -20,6 +20,10 @@ class PlaceholderAiRepository : AiRepository {
         _connectionStatus.value = _connectionStatus.value.copy(isAppCheckActive = active)
     }
 
+    override fun setPreferredModel(modelName: String) {
+        _connectionStatus.value = _connectionStatus.value.copy(modelName = modelName)
+    }
+
     override fun streamChat(history: List<ChatTurn>, userMessage: String): Flow<String> = flow {
         delay(120)
         emit("[Vorschau-Antwort] $userMessage")

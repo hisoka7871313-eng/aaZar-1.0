@@ -50,6 +50,7 @@ import com.example.data.ai.AiInterpretationResult
 import com.example.data.ai.AssistantAction
 import com.example.data.ai.ChatTurn
 import com.example.data.ai.GeminiChatService
+import com.example.data.local.PrivacyPreferencesRepository
 import com.example.screencapture.ScreenCaptureService
 import com.example.system.PermissionChecker
 import com.example.voice.WakeWordForegroundService
@@ -64,6 +65,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
@@ -146,6 +149,14 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             OverlayStateBridge.statusLabel.collect { label ->
                 updateVisibleStatusUi(label)
             }
+        }
+        serviceScope.launch {
+            PrivacyPreferencesRepository(applicationContext).settings
+                .map { it.preferredGeminiModel }
+                .distinctUntilChanged()
+                .collect { modelName ->
+                    geminiChatService.setPreferredModel(modelName)
+                }
         }
     }
 

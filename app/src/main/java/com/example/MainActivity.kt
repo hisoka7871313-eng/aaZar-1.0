@@ -539,6 +539,7 @@ fun AaZarApp(
                         composable(MainActivity.DESTINATION_SETTINGS) {
                             SettingsPrivacyScreen(
                                 state = state,
+                                onSelectGeminiModel = { viewModel.setPreferredGeminiModel(it) },
                                 onRequestMicPermission = {
                                     pendingMicForChat = false
                                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)

@@ -6,7 +6,9 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.ai.GeminiChatService
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -19,7 +21,8 @@ data class AaZarSettings(
     val wakeWordEnabled: Boolean = false,
     val floatingDotEnabled: Boolean = false,
     val floatingDotSizeDp: Int = 54,
-    val requireSensitiveConfirmation: Boolean = true
+    val requireSensitiveConfirmation: Boolean = true,
+    val preferredGeminiModel: String = GeminiChatService.PRIMARY_MODEL
 )
 
 class PrivacyPreferencesRepository(private val context: Context) {
@@ -31,9 +34,11 @@ class PrivacyPreferencesRepository(private val context: Context) {
         val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
         val FLOATING_DOT_ENABLED = booleanPreferencesKey("floating_dot_enabled")
         val FLOATING_DOT_SIZE_DP = intPreferencesKey("floating_dot_size_dp")
+        val PREFERRED_GEMINI_MODEL = stringPreferencesKey("preferred_gemini_model")
     }
 
     val settings: Flow<AaZarSettings> = context.aazarDataStore.data.map { prefs ->
+        val storedModel = prefs[Keys.PREFERRED_GEMINI_MODEL]
         AaZarSettings(
             saveCommandHistory = prefs[Keys.SAVE_HISTORY] ?: true,
             allowScreenContextAnalysis = prefs[Keys.ALLOW_SCREEN_ANALYSIS] ?: true,
@@ -41,7 +46,12 @@ class PrivacyPreferencesRepository(private val context: Context) {
             wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: false,
             floatingDotEnabled = prefs[Keys.FLOATING_DOT_ENABLED] ?: false,
             floatingDotSizeDp = prefs[Keys.FLOATING_DOT_SIZE_DP] ?: 54,
-            requireSensitiveConfirmation = true
+            requireSensitiveConfirmation = true,
+            preferredGeminiModel = if (storedModel in GeminiChatService.SUPPORTED_FREE_MODELS) {
+                storedModel!!
+            } else {
+                GeminiChatService.PRIMARY_MODEL
+            }
         )
     }
 
@@ -67,6 +77,15 @@ class PrivacyPreferencesRepository(private val context: Context) {
 
     suspend fun setFloatingDotSizeDp(sizeDp: Int) {
         context.aazarDataStore.edit { it[Keys.FLOATING_DOT_SIZE_DP] = sizeDp.coerceIn(44, 72) }
+    }
+
+    suspend fun setPreferredGeminiModel(modelName: String) {
+        val valid = if (modelName in GeminiChatService.SUPPORTED_FREE_MODELS) {
+            modelName
+        } else {
+            GeminiChatService.PRIMARY_MODEL
+        }
+        context.aazarDataStore.edit { it[Keys.PREFERRED_GEMINI_MODEL] = valid }
     }
 
     suspend fun resetNonSecurityToggles() {
