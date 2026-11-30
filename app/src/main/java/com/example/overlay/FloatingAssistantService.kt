@@ -38,6 +38,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -115,8 +116,11 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
     private var activeAiJob: Job? = null
     private var hopJob: Job? = null
     private var hopAnimator: ValueAnimator? = null
+    private var projectionJob: Job? = null
     private var highlightOverlayView: FrameLayout? = null
     private var highlightClearRunnable: Runnable? = null
+    private var projectionOverlayView: LinearLayout? = null
+    private var projectionParams: WindowManager.LayoutParams? = null
     private var pendingSensitiveAction: AiInterpretationResult? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -200,7 +204,9 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         activeAiJob?.cancel()
         hopJob?.cancel()
         hopAnimator?.cancel()
+        projectionJob?.cancel()
         clearScreenHighlight()
+        clearScreenProjection()
         runCatching {
             textToSpeech?.stop()
             textToSpeech?.shutdown()
@@ -680,6 +686,19 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                 speakIfReady(summary)
             },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(2)
+                marginEnd = dp(2)
+            }
+        )
+
+        smartRow.addView(
+            createCompactButton("Text lesen", "#FF162032", "#FF60A5FA") {
+                val fullText = AccessibilityBridge.captureFullVisibleText()
+                val result = fullText ?: "Kein lesbarer Bildschirmtext erkannt (Bedienungshilfe prüfen)."
+                showResponseText("aaZar:\n$result")
+                speakIfReady(result.take(400))
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = dp(3)
             }
         )
@@ -738,7 +757,12 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                 }
 
                 var latestReply = ""
-                geminiChatService.streamChat(chatHistory, prompt).collect { partial ->
+                val enrichedPrompt = if (!screenSummary.isNullOrBlank()) {
+                    "[Live-Bildschirmkontext:\n$screenSummary]\n\nNutzer: $prompt"
+                } else {
+                    prompt
+                }
+                geminiChatService.streamChat(chatHistory, enrichedPrompt).collect { partial ->
                     latestReply = partial
                     showResponseText("aaZar: $partial")
                 }
@@ -764,15 +788,17 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         val pending = pendingSensitiveAction ?: return
         pendingSensitiveAction = null
         confirmContainer?.visibility = View.GONE
-        val outcome = when (val action = pending.proposedAction) {
-            is AssistantAction.SensitiveActionDraft -> {
-                "Freigegeben (${action.category.germanTitle}). Aus Sicherheitsgründen führt aaZar keine automatischen Zahlungen, Löschungen oder Nachrichten ohne manuelle App-Interaktion aus."
+        serviceScope.launch {
+            val outcome = when (val action = pending.proposedAction) {
+                is AssistantAction.SensitiveActionDraft -> {
+                    "Freigegeben (${action.category.germanTitle}). Aus Sicherheitsgründen führt aaZar keine automatischen Zahlungen, Löschungen oder Nachrichten ohne manuelle App-Interaktion aus."
+                }
+                else -> executeSafeOverlayAction(action)
             }
-            else -> executeSafeOverlayAction(action)
+            showResponseText("aaZar: $outcome")
+            speakIfReady(outcome)
+            OverlayStateBridge.updateStatus("Bereit")
         }
-        showResponseText("aaZar: $outcome")
-        speakIfReady(outcome)
-        OverlayStateBridge.updateStatus("Bereit")
     }
 
     private fun dismissPendingOverlayAction() {
@@ -783,7 +809,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         OverlayStateBridge.updateStatus("Bereit")
     }
 
-    private fun executeSafeOverlayAction(action: AssistantAction): String {
+    private suspend fun executeSafeOverlayAction(action: AssistantAction): String {
         return when (action) {
             is AssistantAction.AnswerOnly -> "Antwort angezeigt."
             is AssistantAction.OpenApp -> {
@@ -825,6 +851,15 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                     "Tipp-Geste ausgeführt."
                 } else "Tipp-Geste fehlgeschlagen."
             }
+            is AssistantAction.MoveDotTo -> {
+                collapseMenu()
+                val moved = AccessibilityBridge.moveDotDirectlyTo(action.target, action.xRatio, action.yRatio)
+                if (moved) {
+                    "Direkt zu „${action.target}“ bewegt."
+                } else {
+                    "Ziel „${action.target}“ auf dem Bildschirm nicht gefunden."
+                }
+            }
             is AssistantAction.ClickNodeByText -> {
                 if (!AccessibilityBridge.isConnected.value) "Bedienungshilfe ist nicht aktiviert."
                 else if (AccessibilityBridge.clickNodeByText(action.targetText)) {
@@ -837,10 +872,38 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                 } else {
                     val match = AccessibilityBridge.highlightTextOnScreen(action.targetText)
                     if (match != null) {
-                        "Text „${match.matchedText}“ auf dem Bildschirm markiert."
+                        "„${match.matchedText}“ auf dem Bildschirm markiert."
                     } else {
-                        "Kein passender Text „${action.targetText}“ auf dem Bildschirm gefunden."
+                        "Kein passendes Element „${action.targetText}“ auf dem Bildschirm gefunden."
                     }
+                }
+            }
+            is AssistantAction.InsertTextIntoBox -> {
+                if (!AccessibilityBridge.isConnected.value) {
+                    "Bedienungshilfe ist nicht aktiviert."
+                } else {
+                    AccessibilityBridge.insertTextIntoBox(action.textToInsert, action.targetBoxHint).message
+                }
+            }
+            is AssistantAction.ProjectOnScreen -> {
+                OverlayStateBridge.emitVisualEffect(
+                    OverlayVisualEffect.ProjectOnScreen(
+                        queryOrUrl = action.queryOrUrl,
+                        isTextOnly = action.isTextOnly
+                    )
+                )
+                "Projiziere „${action.queryOrUrl}“ auf den Bildschirm."
+            }
+            is AssistantAction.ClearProjection -> {
+                OverlayStateBridge.emitVisualEffect(OverlayVisualEffect.ClearProjection)
+                "Projektion ausgeblendet."
+            }
+            is AssistantAction.ReadScreenText -> {
+                if (!AccessibilityBridge.isConnected.value) {
+                    "Bedienungshilfe ist nicht aktiviert."
+                } else {
+                    AccessibilityBridge.captureFullVisibleText()
+                        ?: "Aktuell ist kein Text auf dem Bildschirm lesbar."
                 }
             }
             is AssistantAction.HopOnScreen -> {
@@ -967,7 +1030,10 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         hopJob = null
         hopAnimator?.cancel()
         hopAnimator = null
+        projectionJob?.cancel()
+        projectionJob = null
         clearScreenHighlight()
+        clearScreenProjection()
         pendingSensitiveAction = null
         confirmContainer?.visibility = View.GONE
         stopInlineMic()
@@ -984,15 +1050,33 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         if (!::windowManager.isInitialized || rootContainer == null) return
         when (effect) {
             is OverlayVisualEffect.HopAround -> startHopSequence(effect.hops)
-            is OverlayVisualEffect.HopToPoint -> {
+            is OverlayVisualEffect.MoveToPoint -> {
                 hopJob?.cancel()
-                animateDotTo(effect.xPx.toInt(), effect.yPx.toInt(), arcHeightDp = 42)
+                val dotPx = dp(dotSizeDp)
+                animateDotTo(
+                    rawTargetX = (effect.xPx - dotPx / 2f).toInt(),
+                    rawTargetY = (effect.yPx - dotPx / 2f).toInt(),
+                    arcHeightDp = 0
+                )
+                effect.statusHint?.let { hint ->
+                    OverlayStateBridge.updateStatus(hint)
+                }
+            }
+            is OverlayVisualEffect.MoveToRatio -> {
+                hopJob?.cancel()
+                val (screenW, screenH) = screenDimensions()
+                val dotPx = dp(dotSizeDp)
+                val targetX = (screenW * effect.xRatio.coerceIn(0.04f, 0.96f) - dotPx / 2f).toInt()
+                val targetY = (screenH * effect.yRatio.coerceIn(0.06f, 0.94f) - dotPx / 2f).toInt()
+                animateDotTo(targetX, targetY, arcHeightDp = 0)
                 effect.statusHint?.let { hint ->
                     OverlayStateBridge.updateStatus(hint)
                 }
             }
             is OverlayVisualEffect.HighlightRect -> showScreenHighlight(effect)
             OverlayVisualEffect.ClearHighlight -> clearScreenHighlight()
+            is OverlayVisualEffect.ProjectOnScreen -> showScreenProjection(effect)
+            OverlayVisualEffect.ClearProjection -> clearScreenProjection()
         }
     }
 
@@ -1110,7 +1194,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             highlightOverlayView = overlayBox
             val runnable = Runnable { clearScreenHighlight() }
             highlightClearRunnable = runnable
-            mainHandler.postDelayed(runnable, 4500L)
+            mainHandler.postDelayed(runnable, 6500L)
         }
     }
 
@@ -1121,6 +1205,174 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             runCatching { windowManager.removeView(view) }
         }
         highlightOverlayView = null
+    }
+
+    private fun showScreenProjection(effect: OverlayVisualEffect.ProjectOnScreen) {
+        clearScreenProjection()
+        val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val (screenW, screenH) = screenDimensions()
+        val cardWidthPx = dp(280).coerceAtMost((screenW * 0.86f).toInt())
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F50B1018"))
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(2), Color.parseColor("#FF38BDF8"))
+            }
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val titleView = TextView(this).apply {
+            val cleanTitle = effect.title ?: WebImageProjector.cleanSearchPhrase(effect.queryOrUrl)
+            text = "aaZar Projektion • ${cleanTitle.take(22)}"
+            setTextColor(Color.parseColor("#FF38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        var isLarge = false
+        val imageView = ImageView(this).apply {
+            visibility = View.GONE
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(210)
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+
+        val resizeBtn = TextView(this).apply {
+            text = "⤢"
+            setTextColor(Color.parseColor("#FFE2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            contentDescription = "Projektion vergrößern oder verkleinern"
+            setOnClickListener {
+                isLarge = !isLarge
+                val lp = imageView.layoutParams
+                lp.height = dp(if (isLarge) 320 else 210)
+                imageView.layoutParams = lp
+                projectionParams?.let { p ->
+                    p.width = dp(if (isLarge) 336 else 280).coerceAtMost((screenW * 0.92f).toInt())
+                    runCatching { windowManager.updateViewLayout(card, p) }
+                }
+            }
+        }
+
+        val closeBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#FF94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setPadding(dp(8), dp(2), dp(4), dp(2))
+            contentDescription = "Projektion schließen"
+            setOnClickListener {
+                OverlayStateBridge.emitVisualEffect(OverlayVisualEffect.ClearProjection)
+            }
+        }
+
+        headerRow.addView(titleView)
+        if (!effect.isTextOnly) {
+            headerRow.addView(resizeBtn)
+        }
+        headerRow.addView(closeBtn)
+        card.addView(headerRow)
+
+        val messageView = TextView(this).apply {
+            text = if (effect.isTextOnly) effect.queryOrUrl else "Lade Bild aus dem Netz…"
+            setTextColor(Color.parseColor("#FFF1F5F9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (effect.isTextOnly) 15f else 12.5f)
+            setPadding(dp(4), dp(8), dp(4), dp(4))
+        }
+        card.addView(messageView)
+        card.addView(imageView)
+
+        val params = WindowManager.LayoutParams(
+            cardWidthPx,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            windowType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = ((screenW - cardWidthPx) / 2).coerceAtLeast(dp(12))
+            y = dp(90).coerceAtMost((screenH * 0.4f).toInt())
+        }
+        projectionParams = params
+
+        // Draggable projection card
+        var startX = 0
+        var startY = 0
+        var touchStartX = 0f
+        var touchStartY = 0f
+        card.setOnTouchListener { _, ev ->
+            val p = projectionParams ?: return@setOnTouchListener false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = p.x
+                    startY = p.y
+                    touchStartX = ev.rawX
+                    touchStartY = ev.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    p.x = (startX + (ev.rawX - touchStartX).toInt()).coerceIn(0, (screenW - dp(80)).coerceAtLeast(0))
+                    p.y = (startY + (ev.rawY - touchStartY).toInt()).coerceIn(dp(24), (screenH - dp(80)).coerceAtLeast(dp(24)))
+                    runCatching { windowManager.updateViewLayout(card, p) }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        runCatching {
+            windowManager.addView(card, params)
+            projectionOverlayView = card
+        }
+
+        if (!effect.isTextOnly) {
+            projectionJob?.cancel()
+            projectionJob = serviceScope.launch {
+                val result = WebImageProjector.fetchImageForProjection(effect.queryOrUrl)
+                if (projectionOverlayView !== card) return@launch
+                if (result.bitmap != null) {
+                    imageView.setImageBitmap(result.bitmap)
+                    imageView.visibility = View.VISIBLE
+                    messageView.visibility = View.GONE
+                    titleView.text = "aaZar • ${result.resolvedTitle.take(24)}"
+                } else {
+                    messageView.text = result.errorMessage ?: "Bild konnte nicht geladen werden."
+                }
+            }
+        }
+    }
+
+    private fun clearScreenProjection() {
+        projectionJob?.cancel()
+        projectionJob = null
+        projectionOverlayView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        projectionOverlayView = null
+        projectionParams = null
     }
 
     private fun showResponseText(text: String) {

@@ -526,8 +526,8 @@ fun AaZarApp(
                                 onAnalyzeScreen = { viewModel.analyzeScreenContext(it) },
                                 onClearCapturedScreen = { viewModel.clearCapturedScreen() },
                                 onExecuteSuggestion = { action, isSensitive ->
-                                    // Always require confirmation before executing screen-suggested actions
-                                    viewModel.executeActionDirectly(action, requireConfirmation = true || isSensitive)
+                                    // Execute safe button/scroll actions directly; confirm only sensitive ones
+                                    viewModel.executeActionDirectly(action, requireConfirmation = isSensitive)
                                 }
                             )
                         }

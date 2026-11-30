@@ -10,6 +10,7 @@ import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.accessibility.AccessibilityBridge
+import com.example.accessibility.LiveScreenSnapshot
 import com.example.data.ai.AiConnectionStatus
 import com.example.data.ai.AiInterpretationResult
 import com.example.data.ai.AiRepository
@@ -101,7 +102,8 @@ data class AaZarDashboardState(
     val isNotificationListenerConnected: Boolean = false,
     val deviceNotifications: List<DeviceNotificationItem> = emptyList(),
     val deviceStats: DeviceStatsSummary = DeviceStatsSummary(),
-    val highlightedScreenText: String? = null
+    val highlightedScreenText: String? = null,
+    val liveScreenSnapshot: LiveScreenSnapshot? = null
 )
 
 private fun PermissionChecker.snapshotPlaceholder() = PermissionStatusSnapshot()
@@ -196,9 +198,10 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         NotificationBridge.isConnected,
         NotificationBridge.activeNotifications,
         _deviceStats,
-        OverlayStateBridge.lastHighlightedLabel
-    ) { notifConnected, notifications, stats, highlighted ->
-        InsightsSlice(notifConnected, notifications, stats, highlighted)
+        OverlayStateBridge.lastHighlightedLabel,
+        AccessibilityBridge.liveScreenSnapshot
+    ) { notifConnected, notifications, stats, highlighted, liveSnapshot ->
+        InsightsSlice(notifConnected, notifications, stats, highlighted, liveSnapshot)
     }
 
     private val baseStateFlow = combine(
@@ -244,7 +247,8 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
             isNotificationListenerConnected = insights.notifConnected,
             deviceNotifications = insights.notifications,
             deviceStats = insights.stats,
-            highlightedScreenText = insights.highlighted
+            highlightedScreenText = insights.highlighted,
+            liveScreenSnapshot = insights.liveSnapshot
         )
     }.stateIn(
         scope = viewModelScope,
@@ -401,7 +405,15 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         activeChatJob = viewModelScope.launch {
             var latestReply = ""
             try {
-                aiRepository.streamChat(priorHistory, trimmed).collect { accumulated ->
+                val liveSummary = if (uiState.value.settings.allowScreenContextAnalysis) {
+                    AccessibilityBridge.captureVisibleUiSummaryOnRequest()
+                } else null
+                val promptForGemini = if (!liveSummary.isNullOrBlank()) {
+                    "[Live-Bildschirmkontext:\n$liveSummary]\n\nNutzer: $trimmed"
+                } else {
+                    trimmed
+                }
+                aiRepository.streamChat(priorHistory, promptForGemini).collect { accumulated ->
                     latestReply = accumulated
                     _chatState.value = ChatUiState.Streaming(accumulated)
                 }
@@ -453,9 +465,14 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
             OverlayStateBridge.updateStatus("Analysiert…")
 
             try {
+                val liveScreenContext = if (uiState.value.settings.allowScreenContextAnalysis) {
+                    AccessibilityBridge.captureVisibleUiSummaryOnRequest() ?: _voluntaryUiTreeSummary.value
+                } else {
+                    null
+                }
                 val interpretation = aiRepository.interpretCommand(
                     commandText = trimmed,
-                    activeScreenSummary = _voluntaryUiTreeSummary.value
+                    activeScreenSummary = liveScreenContext
                 )
                 _latestInterpretation.value = interpretation
 
@@ -562,7 +579,7 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun executeAction(action: AssistantAction): String {
+    private suspend fun executeAction(action: AssistantAction): String {
         return when (action) {
             is AssistantAction.AnswerOnly -> "Antwort von Gemini angezeigt."
             is AssistantAction.OpenApp -> {
@@ -634,6 +651,23 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
                     "Kein passendes Element „${action.targetText}“ auf dem Bildschirm gefunden."
                 }
             }
+            is AssistantAction.MoveDotTo -> {
+                if (!_permissions.value.overlayGranted) {
+                    "Bitte erlaube zuerst „Über anderen Apps einblenden“, damit aaZar sich direkt auf dem Bildschirm bewegen kann."
+                } else {
+                    if (!OverlayStateBridge.isOverlayActive.value) {
+                        FloatingAssistantService.start(appContext, uiState.value.settings.floatingDotSizeDp)
+                        preferencesRepository.setFloatingDotEnabled(true)
+                        delay(320)
+                    }
+                    val moved = AccessibilityBridge.moveDotDirectlyTo(action.target, action.xRatio, action.yRatio)
+                    if (moved) {
+                        "aaZar ist direkt zu „${action.target}“ gegangen."
+                    } else {
+                        "Ziel „${action.target}“ konnte auf dem Bildschirm nicht gefunden werden."
+                    }
+                }
+            }
             is AssistantAction.HighlightText -> {
                 if (!AccessibilityBridge.isConnected.value) {
                     "Bedienungshilfe ist nicht aktiviert. Bitte zuerst einschalten."
@@ -643,9 +677,53 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     val match = AccessibilityBridge.highlightTextOnScreen(action.targetText)
                     if (match != null) {
-                        "Text „${match.matchedText}“ auf dem Bildschirm markiert."
+                        "„${match.matchedText}“ auf dem Bildschirm markiert."
                     } else {
                         "Kein passender Text „${action.targetText}“ auf dem aktuellen Bildschirm gefunden."
+                    }
+                }
+            }
+            is AssistantAction.InsertTextIntoBox -> {
+                if (!AccessibilityBridge.isConnected.value) {
+                    "Bedienungshilfe ist nicht aktiviert."
+                } else {
+                    AccessibilityBridge.insertTextIntoBox(action.textToInsert, action.targetBoxHint).message
+                }
+            }
+            is AssistantAction.ProjectOnScreen -> {
+                if (!_permissions.value.overlayGranted) {
+                    "Bitte erlaube zuerst „Über anderen Apps einblenden“, damit aaZar Dinge auf deinen Bildschirm projizieren kann."
+                } else {
+                    if (!OverlayStateBridge.isOverlayActive.value) {
+                        FloatingAssistantService.start(appContext, uiState.value.settings.floatingDotSizeDp)
+                        preferencesRepository.setFloatingDotEnabled(true)
+                        delay(320)
+                    }
+                    OverlayStateBridge.emitVisualEffect(
+                        OverlayVisualEffect.ProjectOnScreen(
+                            queryOrUrl = action.queryOrUrl,
+                            isTextOnly = action.isTextOnly
+                        )
+                    )
+                    "Projiziere „${action.queryOrUrl}“ auf deinen Bildschirm."
+                }
+            }
+            is AssistantAction.ClearProjection -> {
+                OverlayStateBridge.emitVisualEffect(OverlayVisualEffect.ClearProjection)
+                "Bildschirm-Projektion ausgeblendet."
+            }
+            is AssistantAction.ReadScreenText -> {
+                if (!AccessibilityBridge.isConnected.value) {
+                    "Bedienungshilfe ist nicht aktiviert."
+                } else {
+                    val fullText = AccessibilityBridge.captureFullVisibleText()
+                    if (fullText.isNullOrBlank()) {
+                        "Kein lesbarer Bildschirmtext erkannt."
+                    } else {
+                        if (uiState.value.settings.ttsResponsesEnabled) {
+                            voiceController.speak(fullText.take(450))
+                        }
+                        fullText
                     }
                 }
             }
@@ -736,9 +814,11 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         activeScreenJob = viewModelScope.launch {
             _screenAnalysisState.value = ScreenAnalysisUiState.Analyzing
             try {
+                val liveSummary = _voluntaryUiTreeSummary.value
+                    ?: AccessibilityBridge.captureVisibleUiSummaryOnRequest()
                 val result = aiRepository.analyzeScreenContext(
                     screenshotBitmap = ScreenCaptureBridge.capturedBitmap.value,
-                    uiTreeSummary = _voluntaryUiTreeSummary.value,
+                    uiTreeSummary = liveSummary,
                     userQuestion = userQuestion.takeIf { it.isNotBlank() }
                 )
                 _screenAnalysisState.value = ScreenAnalysisUiState.Success(result)
@@ -947,6 +1027,7 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         val notifConnected: Boolean,
         val notifications: List<DeviceNotificationItem>,
         val stats: DeviceStatsSummary,
-        val highlighted: String?
+        val highlighted: String?,
+        val liveSnapshot: LiveScreenSnapshot?
     )
 }

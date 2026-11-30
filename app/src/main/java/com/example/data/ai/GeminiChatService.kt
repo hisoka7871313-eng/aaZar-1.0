@@ -59,7 +59,14 @@ class GeminiChatService {
                     "ANSWER_ONLY",
                     "OPEN_APP",
                     "CLICK_TEXT",
+                    "TAP_COORDINATES",
+                    "MOVE_DOT_TO",
                     "HIGHLIGHT_TEXT",
+                    "INSERT_TEXT",
+                    "PROJECT_IMAGE",
+                    "PROJECT_TEXT",
+                    "CLEAR_PROJECTION",
+                    "READ_SCREEN_TEXT",
                     "HOP_ON_SCREEN",
                     "READ_NOTIFICATIONS",
                     "SHOW_STATISTICS",
@@ -77,11 +84,15 @@ class GeminiChatService {
                 description = "Erkannte Android-Aktion"
             ),
             "target" to Schema.string(
-                description = "App-Name für OPEN_APP, Elementtext für CLICK_TEXT oder zu markierender Text für HIGHLIGHT_TEXT",
+                description = "App-Name (OPEN_APP), Button/ID (CLICK_TEXT), Zielposition/Element (MOVE_DOT_TO z.B. 'oben rechts' oder '50,80' oder '#3'), Suchtext (HIGHLIGHT_TEXT), Bild-URL/Suchbegriff (PROJECT_IMAGE), Notiztext (PROJECT_TEXT), oder einzufügender Text (INSERT_TEXT)",
+                nullable = true
+            ),
+            "secondaryTarget" to Schema.string(
+                description = "Optionaler Zielkasten/-feldname oder #ID für INSERT_TEXT (z.B. 'Suchfeld' oder '#2')",
                 nullable = true
             ),
             "isSensitive" to Schema.boolean(
-                description = "True bei Nachrichten, Käufen, Löschen, kritischen Einstellungen oder Sicherheitsdialogen"
+                description = "True bei Nachrichten absenden, Käufen, Löschen, Passwörtern, kritischen Einstellungen oder Sicherheitsdialogen"
             ),
             "sensitiveCategory" to Schema.enumeration(
                 values = listOf(
@@ -99,7 +110,7 @@ class GeminiChatService {
                 nullable = true
             )
         ),
-        optionalProperties = listOf("target", "sensitivityReason")
+        optionalProperties = listOf("target", "secondaryTarget", "sensitivityReason")
     )
 
     private val screenSchema = Schema.obj(
@@ -166,10 +177,17 @@ class GeminiChatService {
                     text(
                         "$systemPrompt\nOrdne Nutzerbefehle genau einem actionType zu:\n" +
                             "- OPEN_APP: Wenn der Nutzer eine App öffnen will (target = App-Name).\n" +
-                            "- CLICK_TEXT: Wenn der Nutzer etwas anklicken/antippen will (target = sichtbarer Text/Button).\n" +
-                            "- HIGHLIGHT_TEXT: Wenn der Nutzer einen Text oder ein Wort auf dem Bildschirm markieren/hervorheben will (target = Suchtext).\n" +
-                            "- HOP_ON_SCREEN: Wenn der schwebende Punkt über den Bildschirm springen/hüpfen soll.\n" +
-                            "- READ_NOTIFICATIONS: Wenn der Nutzer Benachrichtigungen checken/vorlesen lassen will.\n" +
+                            "- CLICK_TEXT: Wenn der Nutzer auf einen Button/Element drücken will (target = Button-Text oder #ID).\n" +
+                            "- TAP_COORDINATES: Wenn ein Button nur eine Position hat (target = 'xPct,yPct', z. B. '85,90').\n" +
+                            "- MOVE_DOT_TO: Wenn der schwebende Punkt direkt zu einer Position auf dem Bildschirm (z. B. 'oben rechts', 'mitte', 'unten links', '30,75') oder einem Element (#ID / Name) gehen soll, OHNE zu springen.\n" +
+                            "- HIGHLIGHT_TEXT: Wenn der Nutzer etwas auf dem Bildschirm farbig markieren/hervorheben will (target = Suchtext, #ID oder 'Suchfeld').\n" +
+                            "- INSERT_TEXT: Wenn der Nutzer Text in ein Eingabefeld / einen Kasten einfügen oder schreiben will (target = einzufügender Text, secondaryTarget = optionaler Feldname oder #ID).\n" +
+                            "- PROJECT_IMAGE: Wenn der Nutzer ein Bild aus dem Internet auf den Bildschirm projizieren/anzeigen will (target = klarer Bild-Suchbegriff wie 'Katze' oder direkte HTTPS-URL).\n" +
+                            "- PROJECT_TEXT: Wenn der Nutzer eine Text-Notiz/Info dauerhaft auf den Bildschirm projizieren will (target = anzuzeigender Text).\n" +
+                            "- CLEAR_PROJECTION: Wenn das projizierte Bild/Fenster wieder ausgeblendet werden soll.\n" +
+                            "- READ_SCREEN_TEXT: Wenn der Nutzer den gesamten Text auf dem Bildschirm auslesen/vorlesen lassen will.\n" +
+                            "- HOP_ON_SCREEN: NUR wenn der Nutzer ausdrücklich sagt, dass der Punkt herumspringen/hüpfen soll.\n" +
+                            "- READ_NOTIFICATIONS: Wenn der Nutzer Benachrichtigungen checken will.\n" +
                             "- SHOW_STATISTICS: Wenn der Nutzer App-/Nutzungsstatistiken sehen will.\n" +
                             "- SCROLL_DOWN / SCROLL_UP: Zum Scrollen oder Durchblättern.\n" +
                             "- Bei allgemeinen Fragen wähle ANSWER_ONLY."
@@ -275,6 +293,7 @@ class GeminiChatService {
         val reply = json.optString("assistantReply").ifBlank { "Befehl verarbeitet." }
         val actionType = json.optString("actionType", "ANSWER_ONLY")
         val target = json.optString("target").takeIf { it.isNotBlank() && it != "null" }
+        val secondaryTarget = json.optString("secondaryTarget").takeIf { it.isNotBlank() && it != "null" }
         val isSensitiveFromModel = json.optBoolean("isSensitive", false)
         val sensitiveCategoryRaw = json.optString("sensitiveCategory", "NONE")
         val sensitivityReason = json.optString("sensitivityReason").takeIf { it.isNotBlank() && it != "null" }
@@ -282,6 +301,7 @@ class GeminiChatService {
         val proposedAction = mapCommandAction(
             actionType = actionType,
             target = target,
+            secondaryTarget = secondaryTarget,
             commandText = commandText,
             sensitiveCategoryRaw = sensitiveCategoryRaw,
             reply = reply
@@ -289,7 +309,7 @@ class GeminiChatService {
 
         val enforcedSensitive = isSensitiveFromModel ||
             proposedAction is AssistantAction.SensitiveActionDraft ||
-            hasSensitiveKeyword(commandText)
+            hasSensitiveKeyword(commandText, proposedAction)
 
         return AiInterpretationResult(
             recognizedCommand = commandText,
@@ -442,6 +462,7 @@ class GeminiChatService {
     private fun mapCommandAction(
         actionType: String,
         target: String?,
+        secondaryTarget: String?,
         commandText: String,
         sensitiveCategoryRaw: String,
         reply: String
@@ -452,7 +473,34 @@ class GeminiChatService {
         return when (actionType) {
             "OPEN_APP" -> AssistantAction.OpenApp(target ?: commandText)
             "CLICK_TEXT" -> AssistantAction.ClickNodeByText(target ?: commandText)
+            "TAP_COORDINATES" -> {
+                val coords = parseCoordinateTarget(target)
+                AssistantAction.TapCoordinates(coords.first, coords.second)
+            }
+            "MOVE_DOT_TO" -> {
+                val rawTarget = target ?: commandText
+                val parsed = parseCoordinateTargetOrNull(rawTarget)
+                AssistantAction.MoveDotTo(
+                    target = rawTarget,
+                    xRatio = parsed?.first,
+                    yRatio = parsed?.second
+                )
+            }
             "HIGHLIGHT_TEXT" -> AssistantAction.HighlightText(target ?: commandText)
+            "INSERT_TEXT" -> AssistantAction.InsertTextIntoBox(
+                textToInsert = target ?: "",
+                targetBoxHint = secondaryTarget
+            )
+            "PROJECT_IMAGE" -> AssistantAction.ProjectOnScreen(
+                queryOrUrl = target ?: commandText,
+                isTextOnly = false
+            )
+            "PROJECT_TEXT" -> AssistantAction.ProjectOnScreen(
+                queryOrUrl = target ?: commandText,
+                isTextOnly = true
+            )
+            "CLEAR_PROJECTION" -> AssistantAction.ClearProjection
+            "READ_SCREEN_TEXT" -> AssistantAction.ReadScreenText(question = commandText)
             "HOP_ON_SCREEN" -> AssistantAction.HopOnScreen(hops = 6)
             "READ_NOTIFICATIONS" -> AssistantAction.ReadNotifications
             "SHOW_STATISTICS" -> AssistantAction.ShowStatistics
@@ -479,9 +527,31 @@ class GeminiChatService {
         }
     }
 
-    private fun hasSensitiveKeyword(text: String): Boolean {
+    private fun parseCoordinateTarget(target: String?): Pair<Float, Float> {
+        return parseCoordinateTargetOrNull(target) ?: (0.5f to 0.5f)
+    }
+
+    private fun parseCoordinateTargetOrNull(target: String?): Pair<Float, Float>? {
+        val cleaned = target.orEmpty().trim()
+        if (cleaned.startsWith("#")) return null
+        val parts = cleaned.split(',', ';', ' ')
+            .mapNotNull { it.trim().removeSuffix("%").toFloatOrNull() }
+        if (parts.size >= 2) {
+            val x = if (parts[0] > 1f) parts[0] / 100f else parts[0]
+            val y = if (parts[1] > 1f) parts[1] / 100f else parts[1]
+            return x.coerceIn(0.05f, 0.95f) to y.coerceIn(0.05f, 0.95f)
+        }
+        return null
+    }
+
+    private fun hasSensitiveKeyword(text: String, proposed: AssistantAction): Boolean {
         val lower = text.lowercase(Locale.GERMAN)
         if (lower.contains("benachrichtigung") && !lower.contains("sende") && !lower.contains("schick")) {
+            return false
+        }
+        if (proposed is AssistantAction.InsertTextIntoBox &&
+            !listOf("passwort", "pin", "sende", "schick", "kauf", "bezahl", "überweis").any { lower.contains(it) }
+        ) {
             return false
         }
         return listOf(

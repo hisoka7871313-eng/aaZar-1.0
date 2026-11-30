@@ -19,6 +19,26 @@ sealed interface AssistantAction {
     data class OpenApp(val appQuery: String, override val label: String = "App öffnen: $appQuery") : AssistantAction
     data class ClickNodeByText(val targetText: String, override val label: String = "Element antippen: $targetText") : AssistantAction
     data class HighlightText(val targetText: String, override val label: String = "Text markieren: $targetText") : AssistantAction
+    data class InsertTextIntoBox(
+        val textToInsert: String,
+        val targetBoxHint: String? = null,
+        override val label: String = "In Kasten einfügen: $textToInsert"
+    ) : AssistantAction
+    data class MoveDotTo(
+        val target: String,
+        val xRatio: Float? = null,
+        val yRatio: Float? = null,
+        override val label: String = "Direkt bewegen zu: $target"
+    ) : AssistantAction
+    data class ProjectOnScreen(
+        val queryOrUrl: String,
+        val isTextOnly: Boolean = false,
+        override val label: String = "Auf Bildschirm projizieren: $queryOrUrl"
+    ) : AssistantAction
+    data object ClearProjection : AssistantAction {
+        override val label: String = "Projektion ausblenden"
+    }
+    data class ReadScreenText(val question: String? = null, override val label: String = "Bildschirmtext auslesen") : AssistantAction
     data class HopOnScreen(val hops: Int = 5, override val label: String = "Auf Bildschirm herumspringen") : AssistantAction
     data object ReadNotifications : AssistantAction {
         override val label: String = "Benachrichtigungen prüfen"

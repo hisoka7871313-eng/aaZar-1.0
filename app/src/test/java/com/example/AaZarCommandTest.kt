@@ -92,6 +92,43 @@ class AaZarCommandTest {
         val multiScroll = repo.interpretCommand("Scrolle durch die Seite")
         assertFalse(multiScroll.isSensitive)
         assertEquals(AssistantAction.Scroll(forward = true, steps = 3), multiScroll.proposedAction)
+
+        val readText = repo.interpretCommand("Lies den ganzen Text vom Bildschirm vor")
+        assertFalse(readText.isSensitive)
+        assertTrue(readText.proposedAction is AssistantAction.ReadScreenText)
+
+        val pressButton = repo.interpretCommand("Drücke auf Weiter")
+        assertFalse(pressButton.isSensitive)
+        assertEquals(AssistantAction.ClickNodeByText("Weiter"), pressButton.proposedAction)
+    }
+
+    @Test
+    fun directMoveProjectionAndBoxTextInsertCommandsAreParsed() = runTest {
+        val moveDirect = repo.interpretCommand("Geh auf meinem Bildschirm nach oben rechts")
+        assertFalse(moveDirect.isSensitive)
+        assertTrue(moveDirect.proposedAction is AssistantAction.MoveDotTo)
+        val zone = com.example.accessibility.AccessibilityBridge.resolveScreenZoneRatio("oben rechts")
+        assertEquals(0.86f to 0.14f, zone)
+
+        val projectImage = repo.interpretCommand("Projiziere ein Bild von einer Katze auf meinen Bildschirm")
+        assertFalse(projectImage.isSensitive)
+        assertTrue(projectImage.proposedAction is AssistantAction.ProjectOnScreen)
+        assertFalse((projectImage.proposedAction as AssistantAction.ProjectOnScreen).isTextOnly)
+        assertEquals(
+            "Katze",
+            com.example.overlay.WebImageProjector.cleanSearchPhrase("ein Bild von einer Katze aus dem Netz")
+        )
+
+        val clearProjection = repo.interpretCommand("Projektion schließen")
+        assertFalse(clearProjection.isSensitive)
+        assertEquals(AssistantAction.ClearProjection, clearProjection.proposedAction)
+
+        val insertBox = repo.interpretCommand("Füge Hallo Welt in das Suchfeld ein")
+        assertFalse(insertBox.isSensitive)
+        assertEquals(
+            AssistantAction.InsertTextIntoBox("Hallo Welt", "Suchfeld"),
+            insertBox.proposedAction
+        )
     }
 
     @Test

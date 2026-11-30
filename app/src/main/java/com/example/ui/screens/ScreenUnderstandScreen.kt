@@ -5,6 +5,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,8 +25,11 @@ import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.ScreenshotMonitor
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -54,6 +59,7 @@ import com.example.data.ai.AssistantAction
 import com.example.ui.AaZarDashboardState
 import com.example.ui.ScreenAnalysisUiState
 import com.example.ui.components.FirebasePreviewNoticeBanner
+import com.example.ui.components.StatusPill
 import com.example.ui.theme.AaZarBlueBright
 import com.example.ui.theme.AaZarBlueContainer
 import com.example.ui.theme.AaZarBluePrimary
@@ -67,6 +73,7 @@ import com.example.ui.theme.AaZarSurfaceElevated
 import com.example.ui.theme.AaZarTextPrimary
 import com.example.ui.theme.AaZarTextSecondary
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ScreenUnderstandScreen(
     state: AaZarDashboardState,
@@ -79,6 +86,7 @@ fun ScreenUnderstandScreen(
     modifier: Modifier = Modifier
 ) {
     var question by rememberSaveable { mutableStateOf("") }
+    val liveSnap = state.liveScreenSnapshot
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -91,35 +99,107 @@ fun ScreenUnderstandScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Consent & Privacy Guarantee Card
+            // Live Continuous Accessibility Screen Vision Card (NO confirmation popups needed)
             item {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = AaZarSurface,
-                    border = BorderStroke(1.dp, AaZarBluePrimary.copy(alpha = 0.4f))
+                    border = BorderStroke(1.dp, AaZarBluePrimary.copy(alpha = 0.5f))
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.Top
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Lock,
-                            contentDescription = "Datenschutzgarantie",
-                            tint = AaZarSuccess,
-                            modifier = Modifier.size(22.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Visibility,
+                                    contentDescription = "Live-Bildschirm",
+                                    tint = if (state.isAccessibilityConnected) AaZarSuccess else AaZarCyanAccent
+                                )
+                                Text(
+                                    text = "Live-Bildschirmerkennung",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = AaZarTextPrimary
+                                )
+                            }
+                            StatusPill(
+                                label = if (state.isAccessibilityConnected) "Dauerhaft aktiv" else "Bedienungshilfe aus",
+                                active = state.isAccessibilityConnected,
+                                accentColor = AaZarSuccess
+                            )
+                        }
+
+                        Text(
+                            text = if (state.isAccessibilityConnected) {
+                                "aaZar liest über die Bedienungshilfe laufend alle sichtbaren Texte und drückbaren Buttons automatisch mit – ohne ständige Bestätigung."
+                            } else {
+                                "Aktiviere unter System -> Bedienungshilfe, damit aaZar deinen Bildschirm dauerhaft mitlesen und Buttons drücken kann."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = AaZarTextSecondary
                         )
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = "Freiwilliges Bildschirmverständnis",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = AaZarTextPrimary
-                            )
-                            Text(
-                                text = "Bildschirmaufnahmen erfolgen nur nach deiner ausdrücklichen Zustimmung im Systemdialog, bleiben ausschließlich temporär im Arbeitsspeicher und werden nicht gespeichert.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = AaZarTextSecondary
-                            )
+
+                        if (liveSnap != null) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = AaZarCharcoal
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "${liveSnap.fullTextLines.size} Textzeilen • ${liveSnap.clickableElements.size} Buttons erkannt",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = AaZarCyanAccent
+                                    )
+                                    if (liveSnap.fullTextLines.isNotEmpty()) {
+                                        Text(
+                                            text = liveSnap.fullTextLines.take(8).joinToString("\n"),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = AaZarTextPrimary,
+                                            maxLines = 6
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (liveSnap.clickableElements.isNotEmpty()) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    liveSnap.clickableElements.take(6).forEach { el ->
+                                        AssistChip(
+                                            onClick = {
+                                                onExecuteSuggestion(
+                                                    AssistantAction.TapCoordinates(el.centerXRatio, el.centerYRatio),
+                                                    false
+                                                )
+                                            },
+                                            label = { Text(el.label.take(20)) },
+                                            leadingIcon = {
+                                                Icon(Icons.Filled.TouchApp, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            },
+                                            colors = AssistChipDefaults.assistChipColors(
+                                                containerColor = AaZarSurfaceElevated,
+                                                labelColor = AaZarBlueBright
+                                            )
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

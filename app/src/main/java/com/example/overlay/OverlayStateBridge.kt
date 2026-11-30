@@ -16,7 +16,8 @@ sealed interface OverlayCommandEvent {
 
 sealed interface OverlayVisualEffect {
     data class HopAround(val hops: Int = 5) : OverlayVisualEffect
-    data class HopToPoint(val xPx: Float, val yPx: Float, val statusHint: String? = null) : OverlayVisualEffect
+    data class MoveToPoint(val xPx: Float, val yPx: Float, val statusHint: String? = null) : OverlayVisualEffect
+    data class MoveToRatio(val xRatio: Float, val yRatio: Float, val statusHint: String? = null) : OverlayVisualEffect
     data class HighlightRect(
         val left: Int,
         val top: Int,
@@ -25,6 +26,12 @@ sealed interface OverlayVisualEffect {
         val label: String
     ) : OverlayVisualEffect
     data object ClearHighlight : OverlayVisualEffect
+    data class ProjectOnScreen(
+        val queryOrUrl: String,
+        val title: String? = null,
+        val isTextOnly: Boolean = false
+    ) : OverlayVisualEffect
+    data object ClearProjection : OverlayVisualEffect
 }
 
 object OverlayStateBridge {
@@ -36,6 +43,9 @@ object OverlayStateBridge {
 
     private val _lastHighlightedLabel = MutableStateFlow<String?>(null)
     val lastHighlightedLabel: StateFlow<String?> = _lastHighlightedLabel.asStateFlow()
+
+    private val _activeProjectionLabel = MutableStateFlow<String?>(null)
+    val activeProjectionLabel: StateFlow<String?> = _activeProjectionLabel.asStateFlow()
 
     private val _events = MutableSharedFlow<OverlayCommandEvent>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
@@ -59,6 +69,8 @@ object OverlayStateBridge {
         when (effect) {
             is OverlayVisualEffect.HighlightRect -> _lastHighlightedLabel.value = effect.label
             OverlayVisualEffect.ClearHighlight -> _lastHighlightedLabel.value = null
+            is OverlayVisualEffect.ProjectOnScreen -> _activeProjectionLabel.value = effect.title ?: effect.queryOrUrl
+            OverlayVisualEffect.ClearProjection -> _activeProjectionLabel.value = null
             else -> Unit
         }
         _visualEffects.tryEmit(effect)
