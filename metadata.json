@@ -1,0 +1,6 @@
+{
+  "name": "aaZar",
+  "description": "Persönlicher KI-Handyassistent mit Sprachsteuerung, schwebendem Assistentenpunkt, Accessibility-Steuerung und Gemini über Firebase AI Logic.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

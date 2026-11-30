@@ -1,0 +1,1122 @@
+package com.example.overlay
+
+import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
+import android.animation.ValueAnimator
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.text.InputType
+import android.util.DisplayMetrics
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.accessibility.AccessibilityBridge
+import com.example.data.ai.AiInterpretationResult
+import com.example.data.ai.AssistantAction
+import com.example.data.ai.ChatTurn
+import com.example.data.ai.GeminiChatService
+import com.example.screencapture.ScreenCaptureService
+import com.example.system.PermissionChecker
+import com.example.voice.WakeWordForegroundService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.abs
+
+sealed interface OverlayCommandEvent {
+    data object EmergencyStopAll : OverlayCommandEvent
+    data object OpenVoiceAssistant : OverlayCommandEvent
+    data object OpenChatAssistant : OverlayCommandEvent
+    data object OpenScreenContext : OverlayCommandEvent
+    data object OverlayDisabledByUser : OverlayCommandEvent
+}
+
+object OverlayStateBridge {
+    private val _isOverlayActive = MutableStateFlow(false)
+    val isOverlayActive: StateFlow<Boolean> = _isOverlayActive.asStateFlow()
+
+    private val _statusLabel = MutableStateFlow("Bereit")
+    val statusLabel: StateFlow<String> = _statusLabel.asStateFlow()
+
+    private val _events = MutableSharedFlow<OverlayCommandEvent>(extraBufferCapacity = 8)
+    val events = _events.asSharedFlow()
+
+    fun setOverlayActive(active: Boolean) {
+        _isOverlayActive.value = active
+    }
+
+    fun updateStatus(label: String) {
+        _statusLabel.value = label
+    }
+
+    fun emitEvent(event: OverlayCommandEvent) {
+        _events.tryEmit(event)
+    }
+}
+
+/**
+ * Floating electric-blue dot over other apps (SYSTEM_ALERT_WINDOW).
+ * - Draggable anywhere on screen
+ * - Tap opens a compact aaZar window with visible activity status, inline Chatfeld,
+ *   Mikrofon-Button, Stopptaste, and quick controls.
+ */
+class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
+
+    private lateinit var windowManager: WindowManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val geminiChatService by lazy { GeminiChatService() }
+    private val chatHistory = mutableListOf<ChatTurn>()
+
+    private var rootContainer: LinearLayout? = null
+    private var menuPanel: LinearLayout? = null
+    private var statusBadgeView: TextView? = null
+    private var statusDotView: View? = null
+    private var dotStatusRing: View? = null
+    private var responseView: TextView? = null
+    private var responseScrollView: ScrollView? = null
+    private var confirmContainer: LinearLayout? = null
+    private var confirmSummaryView: TextView? = null
+    private var chatInputField: EditText? = null
+    private var micButtonView: TextView? = null
+    private var dotPulseAnimator: ObjectAnimator? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
+
+    private var isMenuExpanded = false
+    private var dotSizeDp = 54
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var textToSpeech: TextToSpeech? = null
+    private var ttsReady = false
+    private var isListening = false
+    private var activeAiJob: Job? = null
+    private var pendingSensitiveAction: AiInterpretationResult? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        textToSpeech = TextToSpeech(applicationContext, this)
+        serviceScope.launch {
+            OverlayStateBridge.statusLabel.collect { label ->
+                updateVisibleStatusUi(label)
+            }
+        }
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            val res = textToSpeech?.setLanguage(Locale.GERMAN)
+            if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                textToSpeech?.language = Locale.getDefault()
+            }
+            ttsReady = true
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            OverlayStateBridge.emitEvent(OverlayCommandEvent.OverlayDisabledByUser)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!Settings.canDrawOverlays(this)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        dotSizeDp = intent?.getIntExtra(EXTRA_DOT_SIZE_DP, 54)?.coerceIn(44, 72) ?: 54
+
+        ensureChannel()
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val micGranted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val fgsType = if (micGranted) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            }
+            startForeground(NOTIFICATION_ID, notification, fgsType)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        if (rootContainer == null) {
+            attachFloatingView()
+        } else {
+            updateVisibleStatusUi(OverlayStateBridge.statusLabel.value)
+        }
+        OverlayStateBridge.setOverlayActive(true)
+        OverlayStateBridge.updateStatus("Bereit")
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        stopInlineMic()
+        activeAiJob?.cancel()
+        runCatching {
+            textToSpeech?.stop()
+            textToSpeech?.shutdown()
+        }
+        textToSpeech = null
+        serviceScope.cancel()
+        dotPulseAnimator?.cancel()
+        dotPulseAnimator = null
+        rootContainer?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        rootContainer = null
+        menuPanel = null
+        statusBadgeView = null
+        statusDotView = null
+        dotStatusRing = null
+        responseView = null
+        responseScrollView = null
+        confirmContainer = null
+        confirmSummaryView = null
+        pendingSensitiveAction = null
+        chatInputField = null
+        micButtonView = null
+        OverlayStateBridge.setOverlayActive(false)
+        super.onDestroy()
+    }
+
+    private fun attachFloatingView() {
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+        val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            windowType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(20)
+            y = dp(220)
+        }
+        layoutParams = params
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.START
+        }
+
+        // Small glowing round electric-blue dot
+        val dotSizePx = dp(dotSizeDp)
+        val dotWrapper = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dotSizePx, dotSizePx)
+            contentDescription = "aaZar schwebender Assistentenpunkt"
+        }
+
+        val outerHalo = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dotSizePx, dotSizePx)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#383B82F6"))
+                setStroke(dp(2), Color.parseColor("#FF38BDF8"))
+            }
+        }
+        dotStatusRing = outerHalo
+
+        val innerSizePx = dp((dotSizeDp * 0.64f).toInt())
+        val innerOrb = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(innerSizePx, innerSizePx, Gravity.CENTER)
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(
+                    Color.parseColor("#FF22D3EE"),
+                    Color.parseColor("#FF3B82F6"),
+                    Color.parseColor("#FF1D4ED8")
+                )
+            ).apply {
+                shape = GradientDrawable.OVAL
+                setStroke(dp(1), Color.parseColor("#CCFFFFFF"))
+            }
+        }
+
+        // Tiny visible activity dot on the corner of the blue orb
+        val miniIndicator = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(10), dp(10), Gravity.BOTTOM or Gravity.END).apply {
+                marginEnd = dp(3)
+                bottomMargin = dp(3)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#FF10B981"))
+                setStroke(dp(1), Color.parseColor("#FF06080D"))
+            }
+        }
+        statusDotView = miniIndicator
+
+        dotWrapper.addView(outerHalo)
+        dotWrapper.addView(innerOrb)
+        dotWrapper.addView(miniIndicator)
+
+        dotPulseAnimator = ObjectAnimator.ofPropertyValuesHolder(
+            outerHalo,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.92f, 1.08f),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.92f, 1.08f),
+            PropertyValuesHolder.ofFloat(View.ALPHA, 0.72f, 1.0f)
+        ).apply {
+            duration = 1400L
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            start()
+        }
+
+        val panel = buildAaZarFloatingWindow().apply {
+            visibility = View.GONE
+        }
+        menuPanel = panel
+
+        // Draggable touch handling + tap to expand/collapse
+        val (screenW, screenH) = screenDimensions()
+        var initialX = 0
+        var initialY = 0
+        var initialTouchX = 0f
+        var initialTouchY = 0f
+        var moved = false
+
+        dotWrapper.setOnTouchListener { _, event ->
+            val currentParams = layoutParams ?: return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = currentParams.x
+                    initialY = currentParams.y
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    moved = false
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - initialTouchX).toInt()
+                    val dy = (event.rawY - initialTouchY).toInt()
+                    if (abs(dx) > dp(5) || abs(dy) > dp(5)) {
+                        moved = true
+                    }
+                    currentParams.x = (initialX + dx).coerceIn(0, (screenW - dotSizePx).coerceAtLeast(0))
+                    currentParams.y = (initialY + dy).coerceIn(dp(24), (screenH - dotSizePx - dp(24)).coerceAtLeast(dp(24)))
+                    runCatching { windowManager.updateViewLayout(container, currentParams) }
+                    true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        toggleMenu()
+                    }
+                    true
+                }
+
+                else -> false
+            }
+        }
+
+        container.addView(dotWrapper)
+        container.addView(panel)
+        rootContainer = container
+        windowManager.addView(container, params)
+    }
+
+    private fun buildAaZarFloatingWindow(): LinearLayout {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val lp = LinearLayout.LayoutParams(dp(288), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+            layoutParams = lp
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F50B1018"))
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), Color.parseColor("#FF3B82F6"))
+            }
+        }
+
+        // Header: Visible Activity Status + Close Button
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val statusBadge = TextView(this).apply {
+            text = "aaZar • ${OverlayStateBridge.statusLabel.value}"
+            setTextColor(Color.parseColor("#FF60A5FA"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        statusBadgeView = statusBadge
+
+        val closeBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#FF94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(4), dp(4), dp(4))
+            contentDescription = "aaZar Fenster schließen"
+            setOnClickListener { collapseMenu() }
+        }
+        headerRow.addView(statusBadge)
+        headerRow.addView(closeBtn)
+        panel.addView(headerRow)
+
+        // Compact Gemini Response Area
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+            visibility = View.GONE
+        }
+        val replyText = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#FFF1F5F9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF131A26"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#FF1F2B3E"))
+            }
+        }
+        scroll.addView(replyText)
+        responseScrollView = scroll
+        responseView = replyText
+        panel.addView(scroll)
+
+        // Inline Sensitive Action Confirmation Bar (shown only when Gemini detects a sensitive action)
+        val confirmBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF241610"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#FFF59E0B"))
+            }
+            visibility = View.GONE
+        }
+
+        val confirmSummary = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#FFFDE68A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        confirmSummaryView = confirmSummary
+        confirmBox.addView(confirmSummary)
+
+        val confirmButtonsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+            }
+        }
+        confirmButtonsRow.addView(
+            createCompactButton("Bestätigen", "#FFF59E0B", "#FF0B1018") {
+                confirmPendingOverlayAction()
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            }
+        )
+        confirmButtonsRow.addView(
+            createCompactButton("Abbrechen", "#FF1E293B", "#FFE2E8F0") {
+                dismissPendingOverlayAction()
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(4)
+            }
+        )
+        confirmBox.addView(confirmButtonsRow)
+        confirmContainer = confirmBox
+        panel.addView(confirmBox)
+
+        // Inline Chatfeld + Send Button
+        val chatRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+            }
+        }
+
+        val inputField = EditText(this).apply {
+            hint = "Chat mit aaZar…"
+            setHintTextColor(Color.parseColor("#FF64748B"))
+            setTextColor(Color.parseColor("#FFF1F5F9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            maxLines = 2
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF131A26"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#FF2563EB"))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND) {
+                    val msg = text?.toString()?.trim().orEmpty()
+                    if (msg.isNotBlank()) {
+                        setText("")
+                        sendInlineGeminiMessage(msg)
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        chatInputField = inputField
+
+        val sendBtn = TextView(this).apply {
+            text = "Senden"
+            setTextColor(Color.parseColor("#FFF1F5F9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF3B82F6"))
+                cornerRadius = dp(12).toFloat()
+            }
+            setOnClickListener {
+                val msg = inputField.text?.toString()?.trim().orEmpty()
+                if (msg.isNotBlank()) {
+                    inputField.setText("")
+                    hideSoftKeyboard(inputField)
+                    sendInlineGeminiMessage(msg)
+                }
+            }
+        }
+
+        chatRow.addView(inputField)
+        chatRow.addView(sendBtn)
+        panel.addView(chatRow)
+
+        // Primary Action Row: Mikrofon-Button + Stopptaste
+        val primaryControlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+
+        val micBtn = createCompactButton("Mikrofon", "#FF1E3A8A", "#FFE0F2FE") {
+            if (isListening) {
+                stopInlineMic()
+                OverlayStateBridge.updateStatus("Bereit")
+            } else {
+                startInlineMic()
+            }
+        }
+        micButtonView = micBtn
+        primaryControlsRow.addView(
+            micBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            }
+        )
+
+        val stopBtn = createCompactButton("Stopp", "#FF7F1D1D", "#FFFEE2E2") {
+            executeEmergencyStop()
+        }
+        primaryControlsRow.addView(
+            stopBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(4)
+            }
+        )
+        panel.addView(primaryControlsRow)
+
+        // Accessibility Quick Navigation Row (Zurück / Home / App)
+        val navRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+            }
+        }
+
+        navRow.addView(
+            createCompactButton("Zurück", "#FF162032", "#FFE2E8F0") {
+                val ok = AccessibilityBridge.performBack()
+                OverlayStateBridge.updateStatus(if (ok) "Zurück" else "Hilfe nötig")
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(3)
+            }
+        )
+
+        navRow.addView(
+            createCompactButton("Home", "#FF162032", "#FFE2E8F0") {
+                val ok = AccessibilityBridge.performHome()
+                OverlayStateBridge.updateStatus(if (ok) "Home" else "Hilfe nötig")
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(3)
+                marginEnd = dp(3)
+            }
+        )
+
+        navRow.addView(
+            createCompactButton("Vollbild", "#FF162032", "#FF93C5FD") {
+                OverlayStateBridge.emitEvent(OverlayCommandEvent.OpenChatAssistant)
+                openMainScreen(MainActivity.DESTINATION_CHAT)
+                collapseMenu()
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(3)
+            }
+        )
+        panel.addView(navRow)
+
+        // Deactivate Overlay Button
+        panel.addView(
+            createMenuButton("Punkt ausblenden", "#FF1E293B", "#FF94A3B8") {
+                OverlayStateBridge.emitEvent(OverlayCommandEvent.OverlayDisabledByUser)
+                stopSelf()
+            }
+        )
+
+        return panel
+    }
+
+    private fun sendInlineGeminiMessage(prompt: String) {
+        activeAiJob?.cancel()
+        pendingSensitiveAction = null
+        confirmContainer?.visibility = View.GONE
+        OverlayStateBridge.updateStatus("Gemini denkt…")
+        showResponseText("Du: $prompt\n\nGemini prüft…")
+
+        activeAiJob = serviceScope.launch {
+            try {
+                val screenSummary = AccessibilityBridge.captureVisibleUiSummaryOnRequest()
+                val interpretation = geminiChatService.interpretCommand(
+                    commandText = prompt,
+                    activeScreenSummary = screenSummary
+                )
+
+                val proposed = interpretation.proposedAction
+                if (interpretation.isSensitive || proposed is AssistantAction.SensitiveActionDraft) {
+                    pendingSensitiveAction = interpretation
+                    val reason = interpretation.sensitivityReason
+                        ?: "Wichtige Aktion – bitte vor Ausführung ausdrücklich bestätigen."
+                    confirmSummaryView?.text = "Bestätigung nötig: ${proposed.label}\n$reason"
+                    confirmContainer?.visibility = View.VISIBLE
+
+                    chatHistory.add(ChatTurn(isUser = true, text = prompt))
+                    chatHistory.add(ChatTurn(isUser = false, text = interpretation.assistantReply))
+                    showResponseText("aaZar: ${interpretation.assistantReply}")
+                    speakIfReady(interpretation.assistantReply)
+                    OverlayStateBridge.updateStatus("Bestätigung nötig")
+                    return@launch
+                }
+
+                if (proposed !is AssistantAction.AnswerOnly) {
+                    val outcome = executeSafeOverlayAction(proposed)
+                    chatHistory.add(ChatTurn(isUser = true, text = prompt))
+                    chatHistory.add(ChatTurn(isUser = false, text = interpretation.assistantReply))
+                    showResponseText("aaZar: ${interpretation.assistantReply}\nStatus: $outcome")
+                    speakIfReady(interpretation.assistantReply)
+                    OverlayStateBridge.updateStatus("Bereit")
+                    return@launch
+                }
+
+                var latestReply = ""
+                geminiChatService.streamChat(chatHistory, prompt).collect { partial ->
+                    latestReply = partial
+                    showResponseText("aaZar: $partial")
+                }
+                if (latestReply.isNotBlank()) {
+                    chatHistory.add(ChatTurn(isUser = true, text = prompt))
+                    chatHistory.add(ChatTurn(isUser = false, text = latestReply))
+                    speakIfReady(latestReply)
+                    OverlayStateBridge.updateStatus("Bereit")
+                } else {
+                    showResponseText("Keine Antwort von Gemini erhalten.")
+                    OverlayStateBridge.updateStatus("Fehler")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showResponseText("Fehler: ${e.localizedMessage ?: "Anfrage fehlgeschlagen"}")
+                OverlayStateBridge.updateStatus("Fehler")
+            }
+        }
+    }
+
+    private fun confirmPendingOverlayAction() {
+        val pending = pendingSensitiveAction ?: return
+        pendingSensitiveAction = null
+        confirmContainer?.visibility = View.GONE
+        val outcome = when (val action = pending.proposedAction) {
+            is AssistantAction.SensitiveActionDraft -> {
+                "Freigegeben (${action.category.germanTitle}). Aus Sicherheitsgründen führt aaZar keine automatischen Zahlungen, Löschungen oder Nachrichten ohne manuelle App-Interaktion aus."
+            }
+            else -> executeSafeOverlayAction(action)
+        }
+        showResponseText("aaZar: $outcome")
+        speakIfReady(outcome)
+        OverlayStateBridge.updateStatus("Bereit")
+    }
+
+    private fun dismissPendingOverlayAction() {
+        if (pendingSensitiveAction == null) return
+        pendingSensitiveAction = null
+        confirmContainer?.visibility = View.GONE
+        showResponseText("aaZar: Sensible Aktion abgebrochen und nicht ausgeführt.")
+        OverlayStateBridge.updateStatus("Bereit")
+    }
+
+    private fun executeSafeOverlayAction(action: AssistantAction): String {
+        return when (action) {
+            is AssistantAction.AnswerOnly -> "Antwort angezeigt."
+            is AssistantAction.OpenApp -> {
+                PermissionChecker.launchAppByName(this, action.appQuery).fold(
+                    onSuccess = { appName -> "App „$appName“ geöffnet." },
+                    onFailure = { err -> err.message ?: "App konnte nicht geöffnet werden." }
+                )
+            }
+            is AssistantAction.NavigateBack -> {
+                if (!AccessibilityBridge.isConnected.value) "Bedienungshilfe ist nicht aktiviert."
+                else if (AccessibilityBridge.performBack()) "Zurück ausgeführt."
+                else "Zurück fehlgeschlagen."
+            }
+            is AssistantAction.NavigateHome -> {
+                if (!AccessibilityBridge.isConnected.value) "Bedienungshilfe ist nicht aktiviert."
+                else if (AccessibilityBridge.performHome()) "Startbildschirm geöffnet."
+                else "Startbildschirm fehlgeschlagen."
+            }
+            is AssistantAction.NavigateRecents -> {
+                if (!AccessibilityBridge.isConnected.value) "Bedienungshilfe ist nicht aktiviert."
+                else if (AccessibilityBridge.performRecents()) "Letzte Apps geöffnet."
+                else "Aktion fehlgeschlagen."
+            }
+            is AssistantAction.Scroll -> {
+                if (!AccessibilityBridge.isConnected.value) "Bedienungshilfe ist nicht aktiviert."
+                else if (AccessibilityBridge.performScroll(action.forward)) {
+                    if (action.forward) "Nach unten gescrollt." else "Nach oben gescrollt."
+                } else "Kein scrollbarer Bereich gefunden."
+            }
+            is AssistantAction.Swipe -> {
+                if (!AccessibilityBridge.isConnected.value) "Bedienungshilfe ist nicht aktiviert."
+                else if (AccessibilityBridge.performSwipe(action.direction.name)) {
+                    "Wischgeste (${action.direction.germanLabel}) ausgeführt."
+                } else "Wischgeste fehlgeschlagen."
+            }
+            is AssistantAction.TapCoordinates -> {
+                if (!AccessibilityBridge.isConnected.value) "Bedienungshilfe ist nicht aktiviert."
+                else if (AccessibilityBridge.performTapRatio(action.xRatio, action.yRatio)) {
+                    "Tipp-Geste ausgeführt."
+                } else "Tipp-Geste fehlgeschlagen."
+            }
+            is AssistantAction.ClickNodeByText -> {
+                if (!AccessibilityBridge.isConnected.value) "Bedienungshilfe ist nicht aktiviert."
+                else if (AccessibilityBridge.clickNodeByText(action.targetText)) {
+                    "Element „${action.targetText}“ angetippt."
+                } else "Element „${action.targetText}“ nicht gefunden."
+            }
+            is AssistantAction.SensitiveActionDraft -> "Wartet auf Bestätigung."
+        }
+    }
+
+    private fun speakIfReady(text: String) {
+        if (ttsReady && text.isNotBlank()) {
+            textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+        }
+    }
+
+    private fun startInlineMic() {
+        val micGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!micGranted) {
+            showResponseText("Mikrofon-Berechtigung fehlt. Öffne aaZar zum Freigeben.")
+            openMainScreen(MainActivity.DESTINATION_VOICE)
+            collapseMenu()
+            return
+        }
+
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            showResponseText("Spracherkennung auf diesem Gerät nicht verfügbar. Nutze das Chatfeld.")
+            return
+        }
+
+        stopInlineMic()
+        runCatching { textToSpeech?.stop() }
+
+        val sr = SpeechRecognizer.createSpeechRecognizer(applicationContext)
+        speechRecognizer = sr
+        isListening = true
+        micButtonView?.text = "Hört zu…"
+        OverlayStateBridge.updateStatus("Mikrofon aktiv")
+        showResponseText("Ich höre zu… Sprich jetzt.")
+
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+
+            override fun onError(error: Int) {
+                isListening = false
+                micButtonView?.text = "Mikrofon"
+                OverlayStateBridge.updateStatus("Bereit")
+                showResponseText("Keine Sprache erkannt (Code $error). Bitte erneut versuchen.")
+            }
+
+            override fun onResults(results: Bundle?) {
+                isListening = false
+                micButtonView?.text = "Mikrofon"
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()?.trim().orEmpty()
+                if (spoken.isNotBlank()) {
+                    sendInlineGeminiMessage(spoken)
+                } else {
+                    OverlayStateBridge.updateStatus("Bereit")
+                }
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull().orEmpty()
+                if (partial.isNotBlank()) {
+                    showResponseText("Erkannt: $partial")
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "de-DE")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        }
+        runCatching { sr.startListening(intent) }.onFailure { err ->
+            isListening = false
+            micButtonView?.text = "Mikrofon"
+            OverlayStateBridge.updateStatus("Fehler")
+            showResponseText("Mikrofon-Start fehlgeschlagen: ${err.localizedMessage}")
+        }
+    }
+
+    private fun stopInlineMic() {
+        isListening = false
+        micButtonView?.text = "Mikrofon"
+        speechRecognizer?.let {
+            runCatching { it.cancel() }
+            runCatching { it.destroy() }
+        }
+        speechRecognizer = null
+    }
+
+    private fun executeEmergencyStop() {
+        activeAiJob?.cancel()
+        activeAiJob = null
+        pendingSensitiveAction = null
+        confirmContainer?.visibility = View.GONE
+        stopInlineMic()
+        runCatching { textToSpeech?.stop() }
+        AccessibilityBridge.emergencyStopAllActions()
+        WakeWordForegroundService.stop(this)
+        ScreenCaptureService.stop(this)
+        OverlayStateBridge.updateStatus("Gestoppt")
+        OverlayStateBridge.emitEvent(OverlayCommandEvent.EmergencyStopAll)
+        showResponseText("Alle laufenden Aktionen wurden gestoppt.")
+    }
+
+    private fun showResponseText(text: String) {
+        responseScrollView?.visibility = View.VISIBLE
+        responseView?.text = text
+        responseScrollView?.let { sv ->
+            val maxHeight = dp(120)
+            sv.post {
+                if (sv.height > maxHeight) {
+                    val lp = sv.layoutParams
+                    lp.height = maxHeight
+                    sv.layoutParams = lp
+                }
+                sv.fullScroll(View.FOCUS_DOWN)
+            }
+        }
+    }
+
+    private fun updateVisibleStatusUi(status: String) {
+        mainHandler.post {
+            statusBadgeView?.text = "aaZar • $status"
+            val indicatorColor = when {
+                status.contains("Mikrofon", ignoreCase = true) || status.contains("denkt", ignoreCase = true) -> "#FF22D3EE"
+                status.contains("Gestoppt", ignoreCase = true) || status.contains("Fehler", ignoreCase = true) -> "#FFEF4444"
+                else -> "#FF10B981"
+            }
+            (statusDotView?.background as? GradientDrawable)?.setColor(Color.parseColor(indicatorColor))
+            val ringColor = when {
+                status.contains("Mikrofon", ignoreCase = true) -> "#FF22D3EE"
+                status.contains("Gestoppt", ignoreCase = true) -> "#FFEF4444"
+                else -> "#FF38BDF8"
+            }
+            (dotStatusRing?.background as? GradientDrawable)?.setStroke(dp(2), Color.parseColor(ringColor))
+        }
+    }
+
+    private fun createMenuButton(
+        label: String,
+        bgHex: String,
+        textHex: String,
+        onClick: () -> Unit
+    ): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.parseColor(textHex))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(bgHex))
+                cornerRadius = dp(12).toFloat()
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun createCompactButton(
+        label: String,
+        bgHex: String,
+        textHex: String,
+        onClick: () -> Unit
+    ): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.parseColor(textHex))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(9), dp(8), dp(9))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(bgHex))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#FF334155"))
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun toggleMenu() {
+        if (isMenuExpanded) {
+            collapseMenu()
+        } else {
+            expandMenu()
+        }
+    }
+
+    private fun expandMenu() {
+        isMenuExpanded = true
+        menuPanel?.visibility = View.VISIBLE
+        updateVisibleStatusUi(OverlayStateBridge.statusLabel.value)
+        // Allow focus so the user can type into the inline Chatfeld over other apps
+        updateWindowFocusable(focusable = true)
+    }
+
+    private fun collapseMenu() {
+        isMenuExpanded = false
+        chatInputField?.let { hideSoftKeyboard(it) }
+        menuPanel?.visibility = View.GONE
+        updateWindowFocusable(focusable = false)
+    }
+
+    private fun updateWindowFocusable(focusable: Boolean) {
+        val params = layoutParams ?: return
+        val container = rootContainer ?: return
+        params.flags = if (focusable) {
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        } else {
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        }
+        runCatching { windowManager.updateViewLayout(container, params) }
+    }
+
+    private fun hideSoftKeyboard(view: View) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(view.windowToken, 0)
+    }
+
+    private fun openMainScreen(destination: String) {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(MainActivity.EXTRA_DESTINATION, destination)
+        }
+        startActivity(intent)
+    }
+
+    private fun screenDimensions(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = windowManager.currentWindowMetrics.bounds
+            b.width() to b.height()
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(dm)
+            dm.widthPixels to dm.heightPixels
+        }
+    }
+
+    private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "aaZar Schwebender Assistent",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val openPending = PendingIntent.getActivity(
+            this,
+            20,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopPending = PendingIntent.getService(
+            this,
+            21,
+            Intent(this, FloatingAssistantService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(getString(R.string.overlay_notification_title))
+            .setContentText(getString(R.string.overlay_notification_text))
+            .setOngoing(true)
+            .setContentIntent(openPending)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Deaktivieren", stopPending)
+            .build()
+    }
+
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+    }
+
+    companion object {
+        const val CHANNEL_ID = "aazar_floating_dot_channel"
+        const val NOTIFICATION_ID = 4101
+        const val ACTION_STOP = "com.example.overlay.ACTION_STOP_OVERLAY"
+        const val EXTRA_DOT_SIZE_DP = "extra_dot_size_dp"
+
+        fun start(context: Context, dotSizeDp: Int = 54) {
+            val intent = Intent(context, FloatingAssistantService::class.java).apply {
+                putExtra(EXTRA_DOT_SIZE_DP, dotSizeDp)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, FloatingAssistantService::class.java))
+        }
+    }
+}

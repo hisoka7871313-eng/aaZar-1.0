@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">aaZar</string>
+    <string name="app_pronunciation">asa</string>
+    <string name="accessibility_service_label">aaZar Bedienungshilfe</string>
+    <string name="accessibility_service_description">Ermöglicht aaZar auf ausdrücklichen Befehl des Nutzers Tippen, Wischen, Scrollen, Zurück/Home sowie das Bedienen zugänglicher Elemente. Sensible oder wichtige Aktionen erfordern immer eine explizite Bestätigung.</string>
+
+    <string name="nav_home">Startseite</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_voice">Sprache</string>
+    <string name="nav_screen">Bildschirm</string>
+    <string name="nav_history">Verlauf</string>
+    <string name="nav_settings">System</string>
+
+    <string name="emergency_stop_all">Alle Aktionen stoppen</string>
+    <string name="firebase_notice_banner">Verbunden mit Gemini (gemini-3.8-flash) über Firebase AI Logic &amp; App Check (kostenlose Option, ohne API-Schlüssel im APK).</string>
+    <string name="overlay_notification_title">aaZar Assistentenpunkt aktiv</string>
+    <string name="overlay_notification_text">Tippe auf den blauen Punkt für Mikrofon, Chat oder Stopp.</string>
+    <string name="wakeword_notification_title">aaZar Mikrofon aktiv</string>
+    <string name="wakeword_notification_text">Hört sichtbar auf das Aktivierungswort „aaZar“. Jederzeit stoppbar.</string>
+    <string name="screen_notification_title">aaZar Bildschirmfreigabe</string>
+    <string name="screen_notification_text">Erfasst einmalig den freigegebenen Bildschirmkontext.</string>
+</resources>
