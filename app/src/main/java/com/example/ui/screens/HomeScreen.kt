@@ -31,11 +31,16 @@ import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.BubbleChart
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.FormatColorText
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.QueryStats
 import androidx.compose.material.icons.filled.ScreenshotMonitor
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -97,14 +102,19 @@ fun HomeScreen(
     onSubmitCommand: (String) -> Unit,
     onExecuteAction: (AssistantAction) -> Unit,
     onToggleOverlay: (Boolean) -> Unit,
+    onCheckNotifications: () -> Unit,
+    onTriggerHopAround: () -> Unit,
     onOpenChatTab: () -> Unit,
     onOpenVoiceTab: () -> Unit,
     onOpenScreenTab: () -> Unit,
+    onOpenHistoryTab: () -> Unit,
     onOpenSettingsTab: () -> Unit,
     onEmergencyStopAll: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var quickInput by rememberSaveable { mutableStateOf("") }
+    var showAllApps by rememberSaveable { mutableStateOf(false) }
+    var appSearchQuery by rememberSaveable { mutableStateOf("") }
     val isVoiceListening = state.voiceState is VoiceUiState.Listening
     val rms = (state.voiceState as? VoiceUiState.Listening)?.rmsDb ?: 0f
 
@@ -261,7 +271,7 @@ fun HomeScreen(
                             onValueChange = { quickInput = it },
                             placeholder = {
                                 Text(
-                                    "z. B. „Öffne Einstellungen“, „Scroll runter“, „Zurück“",
+                                    "z. B. „Check Benachrichtigungen“, „Markiere Startseite“, „Spring herum“",
                                     color = AaZarTextSecondary
                                 )
                             },
@@ -450,6 +460,145 @@ fun HomeScreen(
                 }
             }
 
+            // 4b. Notifications & Live App Statistics Card
+            item {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = AaZarSurface,
+                    border = BorderStroke(1.dp, AaZarOutline)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.QueryStats,
+                                    contentDescription = "Statistiken & Benachrichtigungen",
+                                    tint = AaZarCyanAccent
+                                )
+                                Text(
+                                    text = "Mitteilungen & Statistiken",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = AaZarTextPrimary
+                                )
+                            }
+                            StatusPill(
+                                label = "${state.supportedApps.size} Apps",
+                                active = true,
+                                accentColor = AaZarBlueBright
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = AaZarSurfaceElevated,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = if (state.permissions.notificationListenerEnabled) {
+                                            "${state.deviceNotifications.size} aktiv"
+                                        } else {
+                                            "Freigabe aus"
+                                        },
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = if (state.permissions.notificationListenerEnabled) AaZarSuccess else AaZarWarning
+                                    )
+                                    Text(
+                                        text = "Benachrichtigungen",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = AaZarTextSecondary
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = AaZarSurfaceElevated,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = if (state.deviceStats.usageAccessGranted) {
+                                            state.deviceStats.formattedTotalScreenTime
+                                        } else {
+                                            "${state.history.size} Befehle"
+                                        },
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = AaZarCyanAccent
+                                    )
+                                    Text(
+                                        text = if (state.deviceStats.usageAccessGranted) "Bildschirmzeit heute" else "aaZar Aktivität",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = AaZarTextSecondary
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    if (state.permissions.notificationListenerEnabled) {
+                                        onCheckNotifications()
+                                    } else {
+                                        onOpenSettingsTab()
+                                    }
+                                },
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = AaZarBlueContainer,
+                                    contentColor = AaZarCyanAccent
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("home_check_notifications_button")
+                            ) {
+                                Icon(Icons.Filled.NotificationsActive, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (state.permissions.notificationListenerEnabled) "Mitteilungen" else "Freigeben")
+                            }
+                            FilledTonalButton(
+                                onClick = onOpenHistoryTab,
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = AaZarSurfaceElevated,
+                                    contentColor = AaZarBlueBright
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("home_open_stats_button")
+                            ) {
+                                Icon(Icons.Filled.QueryStats, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Statistiken")
+                            }
+                        }
+                    }
+                }
+            }
+
             // 5. Accessibility & Supported Apps Quick Controls
             item {
                 Surface(
@@ -578,19 +727,93 @@ fun HomeScreen(
                                     labelColor = AaZarTextPrimary
                                 )
                             )
+                            AssistChip(
+                                onClick = onTriggerHopAround,
+                                label = { Text("Herumspringen") },
+                                leadingIcon = {
+                                    Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = AaZarSurfaceElevated,
+                                    labelColor = AaZarCyanAccent
+                                ),
+                                modifier = Modifier.testTag("quick_action_hop")
+                            )
+                            AssistChip(
+                                onClick = { onExecuteAction(AssistantAction.HighlightText("aaZar")) },
+                                label = { Text("Text markieren") },
+                                leadingIcon = {
+                                    Icon(Icons.Filled.FormatColorText, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = AaZarSurfaceElevated,
+                                    labelColor = AaZarCyanAccent
+                                ),
+                                modifier = Modifier.testTag("quick_action_highlight")
+                            )
                         }
 
                         if (state.supportedApps.isNotEmpty()) {
-                            Text(
-                                text = "Unterstützte Apps schnell öffnen",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = AaZarTextSecondary
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Alle Apps auf dem Handy (${state.supportedApps.size})",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = AaZarTextSecondary
+                                )
+                                FilledTonalButton(
+                                    onClick = { showAllApps = !showAllApps },
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = AaZarSurfaceElevated,
+                                        contentColor = AaZarBlueBright
+                                    ),
+                                    modifier = Modifier.testTag("home_toggle_all_apps_button")
+                                ) {
+                                    Text(if (showAllApps) "Weniger" else "Alle öffnen")
+                                }
+                            }
+
+                            AnimatedVisibility(visible = showAllApps) {
+                                OutlinedTextField(
+                                    value = appSearchQuery,
+                                    onValueChange = { appSearchQuery = it },
+                                    placeholder = { Text("App suchen…", color = AaZarTextSecondary) },
+                                    leadingIcon = {
+                                        Icon(Icons.Filled.Search, contentDescription = null, tint = AaZarBlueBright)
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = AaZarBluePrimary,
+                                        unfocusedBorderColor = AaZarOutline,
+                                        focusedTextColor = AaZarTextPrimary,
+                                        unfocusedTextColor = AaZarTextPrimary
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("home_app_search_input")
+                                )
+                            }
+
+                            val displayedApps = if (showAllApps) {
+                                val q = appSearchQuery.trim()
+                                if (q.isBlank()) state.supportedApps
+                                else state.supportedApps.filter {
+                                    it.label.contains(q, ignoreCase = true) ||
+                                        it.packageName.contains(q, ignoreCase = true)
+                                }
+                            } else {
+                                state.supportedApps.take(8)
+                            }
+
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                state.supportedApps.take(6).forEach { app ->
+                                displayedApps.forEach { app ->
                                     AssistChip(
                                         onClick = { onExecuteAction(AssistantAction.OpenApp(app.label)) },
                                         label = { Text(app.label) },

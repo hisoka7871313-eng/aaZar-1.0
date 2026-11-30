@@ -59,6 +59,10 @@ class GeminiChatService {
                     "ANSWER_ONLY",
                     "OPEN_APP",
                     "CLICK_TEXT",
+                    "HIGHLIGHT_TEXT",
+                    "HOP_ON_SCREEN",
+                    "READ_NOTIFICATIONS",
+                    "SHOW_STATISTICS",
                     "SCROLL_DOWN",
                     "SCROLL_UP",
                     "SWIPE_LEFT",
@@ -73,7 +77,7 @@ class GeminiChatService {
                 description = "Erkannte Android-Aktion"
             ),
             "target" to Schema.string(
-                description = "App-Name für OPEN_APP, Elementtext für CLICK_TEXT oder Zusammenfassung",
+                description = "App-Name für OPEN_APP, Elementtext für CLICK_TEXT oder zu markierender Text für HIGHLIGHT_TEXT",
                 nullable = true
             ),
             "isSensitive" to Schema.boolean(
@@ -160,8 +164,15 @@ class GeminiChatService {
                 },
                 systemInstruction = content {
                     text(
-                        "$systemPrompt\nOrdne Nutzerbefehle genau einem actionType zu. " +
-                            "Bei allgemeinen Fragen wähle ANSWER_ONLY."
+                        "$systemPrompt\nOrdne Nutzerbefehle genau einem actionType zu:\n" +
+                            "- OPEN_APP: Wenn der Nutzer eine App öffnen will (target = App-Name).\n" +
+                            "- CLICK_TEXT: Wenn der Nutzer etwas anklicken/antippen will (target = sichtbarer Text/Button).\n" +
+                            "- HIGHLIGHT_TEXT: Wenn der Nutzer einen Text oder ein Wort auf dem Bildschirm markieren/hervorheben will (target = Suchtext).\n" +
+                            "- HOP_ON_SCREEN: Wenn der schwebende Punkt über den Bildschirm springen/hüpfen soll.\n" +
+                            "- READ_NOTIFICATIONS: Wenn der Nutzer Benachrichtigungen checken/vorlesen lassen will.\n" +
+                            "- SHOW_STATISTICS: Wenn der Nutzer App-/Nutzungsstatistiken sehen will.\n" +
+                            "- SCROLL_DOWN / SCROLL_UP: Zum Scrollen oder Durchblättern.\n" +
+                            "- Bei allgemeinen Fragen wähle ANSWER_ONLY."
                     )
                 }
             )
@@ -435,11 +446,18 @@ class GeminiChatService {
         sensitiveCategoryRaw: String,
         reply: String
     ): AssistantAction {
+        val multiScroll = commandText.lowercase(Locale.GERMAN).let {
+            it.contains("durch") || it.contains("mehr") || it.contains("weiter")
+        }
         return when (actionType) {
             "OPEN_APP" -> AssistantAction.OpenApp(target ?: commandText)
             "CLICK_TEXT" -> AssistantAction.ClickNodeByText(target ?: commandText)
-            "SCROLL_DOWN" -> AssistantAction.Scroll(forward = true)
-            "SCROLL_UP" -> AssistantAction.Scroll(forward = false)
+            "HIGHLIGHT_TEXT" -> AssistantAction.HighlightText(target ?: commandText)
+            "HOP_ON_SCREEN" -> AssistantAction.HopOnScreen(hops = 6)
+            "READ_NOTIFICATIONS" -> AssistantAction.ReadNotifications
+            "SHOW_STATISTICS" -> AssistantAction.ShowStatistics
+            "SCROLL_DOWN" -> AssistantAction.Scroll(forward = true, steps = if (multiScroll) 3 else 1)
+            "SCROLL_UP" -> AssistantAction.Scroll(forward = false, steps = if (multiScroll) 3 else 1)
             "SWIPE_LEFT" -> AssistantAction.Swipe(SwipeDirection.LEFT)
             "SWIPE_RIGHT" -> AssistantAction.Swipe(SwipeDirection.RIGHT)
             "SWIPE_UP" -> AssistantAction.Swipe(SwipeDirection.UP)
@@ -463,6 +481,9 @@ class GeminiChatService {
 
     private fun hasSensitiveKeyword(text: String): Boolean {
         val lower = text.lowercase(Locale.GERMAN)
+        if (lower.contains("benachrichtigung") && !lower.contains("sende") && !lower.contains("schick")) {
+            return false
+        }
         return listOf(
             "sende", "schick", "nachricht", "whatsapp", "sms",
             "kauf", "bestell", "bezahl", "lösch", "deinstallier",

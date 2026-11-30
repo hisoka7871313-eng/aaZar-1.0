@@ -18,8 +18,20 @@ sealed interface AssistantAction {
     data class AnswerOnly(override val label: String = "Antwort anzeigen") : AssistantAction
     data class OpenApp(val appQuery: String, override val label: String = "App öffnen: $appQuery") : AssistantAction
     data class ClickNodeByText(val targetText: String, override val label: String = "Element antippen: $targetText") : AssistantAction
+    data class HighlightText(val targetText: String, override val label: String = "Text markieren: $targetText") : AssistantAction
+    data class HopOnScreen(val hops: Int = 5, override val label: String = "Auf Bildschirm herumspringen") : AssistantAction
+    data object ReadNotifications : AssistantAction {
+        override val label: String = "Benachrichtigungen prüfen"
+    }
+    data object ShowStatistics : AssistantAction {
+        override val label: String = "Statistiken anzeigen"
+    }
     data class TapCoordinates(val xRatio: Float, val yRatio: Float, override val label: String = "Auf Bildschirm tippen") : AssistantAction
-    data class Scroll(val forward: Boolean, override val label: String = if (forward) "Nach unten scrollen" else "Nach oben scrollen") : AssistantAction
+    data class Scroll(
+        val forward: Boolean,
+        val steps: Int = 1,
+        override val label: String = if (forward) "Nach unten scrollen" else "Nach oben scrollen"
+    ) : AssistantAction
     data class Swipe(val direction: SwipeDirection, override val label: String = "Wischen: ${direction.germanLabel}") : AssistantAction
     data object NavigateBack : AssistantAction {
         override val label: String = "Zurück navigieren"

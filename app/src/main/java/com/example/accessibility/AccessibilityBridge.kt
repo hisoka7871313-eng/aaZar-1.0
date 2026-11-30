@@ -5,6 +5,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.lang.ref.WeakReference
 
+data class HighlightedScreenMatch(
+    val matchedText: String,
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int
+)
+
 object AccessibilityBridge {
 
     private var serviceRef: WeakReference<AaZarAccessibilityService>? = null
@@ -52,7 +60,8 @@ object AccessibilityBridge {
 
     fun performRecents(): Boolean = serviceOrNull()?.performRecentsAction() ?: false
 
-    fun performScroll(forward: Boolean): Boolean = serviceOrNull()?.performScrollAction(forward) ?: false
+    fun performScroll(forward: Boolean, steps: Int = 1): Boolean =
+        serviceOrNull()?.performScrollAction(forward, steps) ?: false
 
     fun performSwipe(direction: String): Boolean = serviceOrNull()?.performSwipeGesture(direction) ?: false
 
@@ -61,6 +70,9 @@ object AccessibilityBridge {
 
     fun clickNodeByText(targetText: String): Boolean =
         serviceOrNull()?.clickNodeMatchingText(targetText) ?: false
+
+    fun highlightTextOnScreen(targetText: String): HighlightedScreenMatch? =
+        serviceOrNull()?.highlightNodeMatchingText(targetText)
 
     fun captureVisibleUiSummaryOnRequest(): String? =
         serviceOrNull()?.collectVisibleUiSummary()

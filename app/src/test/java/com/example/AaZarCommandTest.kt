@@ -68,7 +68,35 @@ class AaZarCommandTest {
     }
 
     @Test
+    fun notificationsStatsHighlightHopClickAndScrollCommandsAreParsed() = runTest {
+        val notif = repo.interpretCommand("aaZar check meine Benachrichtigungen")
+        assertFalse(notif.isSensitive)
+        assertEquals(AssistantAction.ReadNotifications, notif.proposedAction)
+
+        val stats = repo.interpretCommand("Zeig mir meine Statistiken")
+        assertFalse(stats.isSensitive)
+        assertEquals(AssistantAction.ShowStatistics, stats.proposedAction)
+
+        val hop = repo.interpretCommand("Spring auf dem Bildschirm herum")
+        assertFalse(hop.isSensitive)
+        assertTrue(hop.proposedAction is AssistantAction.HopOnScreen)
+
+        val highlight = repo.interpretCommand("Markiere Einstellungen")
+        assertFalse(highlight.isSensitive)
+        assertEquals(AssistantAction.HighlightText("Einstellungen"), highlight.proposedAction)
+
+        val click = repo.interpretCommand("Klicke auf Speichern")
+        assertFalse(click.isSensitive)
+        assertEquals(AssistantAction.ClickNodeByText("Speichern"), click.proposedAction)
+
+        val multiScroll = repo.interpretCommand("Scrolle durch die Seite")
+        assertFalse(multiScroll.isSensitive)
+        assertEquals(AssistantAction.Scroll(forward = true, steps = 3), multiScroll.proposedAction)
+    }
+
+    @Test
     fun geminiModelIsFreeTierFlash() {
         assertEquals("gemini-3.8-flash", GeminiChatService.MODEL_NAME)
+        assertTrue(GeminiChatService.SUPPORTED_FREE_MODELS.contains("gemini-3.5-flash-lite"))
     }
 }

@@ -68,17 +68,58 @@ class PlaceholderAiRepository : AiRepository {
                 isSensitive = false
             )
 
+            normalized.contains("benachrichtigung") || normalized.contains("mitteilung") -> AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "[Vorschau-Antwort] Ich prüfe deine aktuellen Benachrichtigungen.",
+                proposedAction = AssistantAction.ReadNotifications,
+                isSensitive = false
+            )
+
+            normalized.contains("statistik") || normalized.contains("bildschirmzeit") || normalized.contains("nutzungszeit") -> AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "[Vorschau-Antwort] Ich zeige deine App- und Nutzungsstatistiken.",
+                proposedAction = AssistantAction.ShowStatistics,
+                isSensitive = false
+            )
+
+            normalized.contains("spring") || normalized.contains("hüpf") || normalized.contains("herumspring") -> AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "[Vorschau-Antwort] Der blaue Punkt springt über den Bildschirm.",
+                proposedAction = AssistantAction.HopOnScreen(hops = 6),
+                isSensitive = false
+            )
+
+            normalized.contains("markier") || normalized.contains("heb") -> {
+                val target = trimmed
+                    .replaceFirst(Regex("^(?:[aA]a[zZ]ar[,:]?\\s*|[aA]sa[,:]?\\s*)?(?:[mM]arkier[e]?|[hH]eb[e]?)\\s+"), "")
+                    .replace(Regex("\\s+hervor$"), "")
+                    .trim()
+                    .ifBlank { "Einstellungen" }
+                AiInterpretationResult(
+                    recognizedCommand = trimmed,
+                    assistantReply = "[Vorschau-Antwort] Ich markiere „$target“ auf dem Bildschirm.",
+                    proposedAction = AssistantAction.HighlightText(target),
+                    isSensitive = false
+                )
+            }
+
             normalized.contains("scroll") && (normalized.contains("hoch") || normalized.contains("oben")) -> AiInterpretationResult(
                 recognizedCommand = trimmed,
                 assistantReply = "[Vorschau-Antwort] Ich scrolle auf dem aktuellen Bildschirm nach oben.",
-                proposedAction = AssistantAction.Scroll(forward = false),
+                proposedAction = AssistantAction.Scroll(
+                    forward = false,
+                    steps = if (normalized.contains("durch")) 3 else 1
+                ),
                 isSensitive = false
             )
 
             normalized.contains("scroll") -> AiInterpretationResult(
                 recognizedCommand = trimmed,
                 assistantReply = "[Vorschau-Antwort] Ich scrolle auf dem aktuellen Bildschirm nach unten.",
-                proposedAction = AssistantAction.Scroll(forward = true),
+                proposedAction = AssistantAction.Scroll(
+                    forward = true,
+                    steps = if (normalized.contains("durch")) 3 else 1
+                ),
                 isSensitive = false
             )
 
@@ -110,9 +151,9 @@ class PlaceholderAiRepository : AiRepository {
                 )
             }
 
-            normalized.startsWith("tippe auf ") || normalized.startsWith("klicke auf ") -> {
+            normalized.startsWith("tippe auf ") || normalized.startsWith("klicke auf ") || normalized.startsWith("klick ") -> {
                 val target = trimmed
-                    .replaceFirst(Regex("^(?:[aA]a[zZ]ar[,:]?\\s*|[aA]sa[,:]?\\s*)?(?:[tT]ippe|[kK]licke)\\s+[aA]uf\\s+"), "")
+                    .replaceFirst(Regex("^(?:[aA]a[zZ]ar[,:]?\\s*|[aA]sa[,:]?\\s*)?(?:[tT]ippe|[kK]licke?)(?:\\s+[aA]uf)?\\s+"), "")
                     .trim()
                 AiInterpretationResult(
                     recognizedCommand = trimmed,
@@ -213,7 +254,8 @@ class PlaceholderAiRepository : AiRepository {
 
     private fun detectSensitiveAction(normalized: String, original: String): AiInterpretationResult? {
         val match: Pair<SensitiveCategory, String>? = when {
-            listOf("sende", "schick", "nachricht", "whatsapp", "sms", "mail", "schreib").any { normalized.contains(it) } ->
+            listOf("sende", "schick", "nachricht", "whatsapp", "sms", "mail", "schreib").any { normalized.contains(it) } &&
+                !normalized.contains("benachrichtigung") ->
                 SensitiveCategory.SEND_MESSAGE to "Das Versenden von Nachrichten erfordert aus Sicherheitsgründen deine ausdrückliche Freigabe."
 
             listOf("kauf", "bestell", "bezahl", "warenkorb", "überweis", "abo").any { normalized.contains(it) } ->

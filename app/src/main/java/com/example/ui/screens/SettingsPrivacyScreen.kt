@@ -25,6 +25,8 @@ import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.QueryStats
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -70,6 +72,8 @@ fun SettingsPrivacyScreen(
     onRequestNotificationPermission: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit,
+    onOpenUsageStatsSettings: () -> Unit,
     onToggleOverlay: (Boolean) -> Unit,
     onDotSizeChange: (Int) -> Unit,
     onToggleTts: (Boolean) -> Unit,
@@ -219,6 +223,24 @@ fun SettingsPrivacyScreen(
                         actionLabel = if (state.permissions.notificationsGranted) "Erteilt" else "Erlauben",
                         onAction = onRequestNotificationPermission,
                         testTag = "perm_notif_button"
+                    )
+                    PermissionRow(
+                        icon = Icons.Filled.NotificationsActive,
+                        title = "Benachrichtigungen checken",
+                        description = "Erlaubt aaZar, eingehende Handy-Mitteilungen anderer Apps zu lesen und vorzulesen.",
+                        granted = state.permissions.notificationListenerEnabled,
+                        actionLabel = if (state.permissions.notificationListenerEnabled) "Aktiv" else "Freigeben",
+                        onAction = onOpenNotificationListenerSettings,
+                        testTag = "perm_notif_listener_button"
+                    )
+                    PermissionRow(
+                        icon = Icons.Filled.QueryStats,
+                        title = "App-Nutzungsstatistiken",
+                        description = "Zeigt Bildschirmzeit, meistgenutzte Apps und Live-Statistiken.",
+                        granted = state.permissions.usageStatsGranted,
+                        actionLabel = if (state.permissions.usageStatsGranted) "Aktiv" else "Freigeben",
+                        onAction = onOpenUsageStatsSettings,
+                        testTag = "perm_usage_stats_button"
                     )
                 }
             }

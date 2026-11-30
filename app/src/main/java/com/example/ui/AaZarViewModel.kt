@@ -22,11 +22,16 @@ import com.example.data.local.AaZarSettings
 import com.example.data.local.CommandHistoryEntity
 import com.example.data.local.CommandHistoryRepository
 import com.example.data.local.PrivacyPreferencesRepository
+import com.example.notifications.DeviceNotificationItem
+import com.example.notifications.NotificationBridge
 import com.example.overlay.FloatingAssistantService
 import com.example.overlay.OverlayCommandEvent
 import com.example.overlay.OverlayStateBridge
+import com.example.overlay.OverlayVisualEffect
 import com.example.screencapture.ScreenCaptureBridge
 import com.example.screencapture.ScreenCaptureService
+import com.example.system.AppUsageStatsProvider
+import com.example.system.DeviceStatsSummary
 import com.example.system.PermissionChecker
 import com.example.system.PermissionStatusSnapshot
 import com.example.system.SupportedAppInfo
@@ -36,6 +41,7 @@ import com.example.voice.WakeWordBridge
 import com.example.voice.WakeWordForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.collectLatest
@@ -91,7 +97,11 @@ data class AaZarDashboardState(
     val screenAnalysisState: ScreenAnalysisUiState = ScreenAnalysisUiState.Idle,
     val supportedApps: List<SupportedAppInfo> = emptyList(),
     val history: List<CommandHistoryEntity> = emptyList(),
-    val emergencyBannerMessage: String? = null
+    val emergencyBannerMessage: String? = null,
+    val isNotificationListenerConnected: Boolean = false,
+    val deviceNotifications: List<DeviceNotificationItem> = emptyList(),
+    val deviceStats: DeviceStatsSummary = DeviceStatsSummary(),
+    val highlightedScreenText: String? = null
 )
 
 private fun PermissionChecker.snapshotPlaceholder() = PermissionStatusSnapshot()
@@ -127,6 +137,7 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
     private val _voluntaryUiTreeSummary = MutableStateFlow<String?>(null)
     private val _screenAnalysisState = MutableStateFlow<ScreenAnalysisUiState>(ScreenAnalysisUiState.Idle)
     private val _emergencyBanner = MutableStateFlow<String?>(null)
+    private val _deviceStats = MutableStateFlow(DeviceStatsSummary())
 
     private var activeCommandJob: Job? = null
     private var activeChatJob: Job? = null
@@ -181,7 +192,16 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         ScreenSlice(bitmap, captureMsg, uiTree, analysisState, apps)
     }
 
-    val uiState = combine(
+    private val insightsFlows = combine(
+        NotificationBridge.isConnected,
+        NotificationBridge.activeNotifications,
+        _deviceStats,
+        OverlayStateBridge.lastHighlightedLabel
+    ) { notifConnected, notifications, stats, highlighted ->
+        InsightsSlice(notifConnected, notifications, stats, highlighted)
+    }
+
+    private val baseStateFlow = combine(
         coreFlows,
         liveServiceFlows,
         commandFlows,
@@ -214,6 +234,18 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
             history = chatHist.history,
             emergencyBannerMessage = chatHist.banner
         )
+    }
+
+    val uiState = combine(
+        baseStateFlow,
+        insightsFlows
+    ) { base, insights ->
+        base.copy(
+            isNotificationListenerConnected = insights.notifConnected,
+            deviceNotifications = insights.notifications,
+            deviceStats = insights.stats,
+            highlightedScreenText = insights.highlighted
+        )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
@@ -227,6 +259,7 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         observePreferredModel()
         observeOverlayEvents()
         observeWakeWordCommands()
+        refreshSystemStatus()
     }
 
     private fun observePreferredModel() {
@@ -295,7 +328,40 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshSystemStatus() {
         _permissions.value = PermissionChecker.snapshot(appContext)
-        _supportedApps.value = PermissionChecker.queryLaunchableApps(appContext)
+        val apps = PermissionChecker.queryLaunchableApps(appContext)
+        _supportedApps.value = apps
+        NotificationBridge.refreshNow()
+        _deviceStats.value = AppUsageStatsProvider.collectSummary(
+            context = appContext,
+            totalAaZarCommandsCount = uiState.value.history.size,
+            installedAppsCount = apps.size,
+            activeNotificationsCount = NotificationBridge.activeNotifications.value.size
+        )
+    }
+
+    fun checkNotificationsNow() {
+        NotificationBridge.refreshNow()
+        val summary = NotificationBridge.summarizeNotifications()
+        _executionMessage.value = summary
+        if (uiState.value.settings.ttsResponsesEnabled) {
+            voiceController.speak(summary)
+        }
+    }
+
+    fun triggerHopAround(hops: Int = 6) {
+        viewModelScope.launch {
+            if (!PermissionChecker.snapshot(appContext).overlayGranted) {
+                _executionMessage.value = "Bitte erlaube zuerst „Über anderen Apps einblenden“, damit aaZar herumspringen kann."
+                return@launch
+            }
+            if (!OverlayStateBridge.isOverlayActive.value) {
+                FloatingAssistantService.start(appContext, uiState.value.settings.floatingDotSizeDp)
+                preferencesRepository.setFloatingDotEnabled(true)
+                delay(320)
+            }
+            OverlayStateBridge.emitVisualEffect(OverlayVisualEffect.HopAround(hops))
+            _executionMessage.value = "aaZar springt über deinen Bildschirm."
+        }
     }
 
     fun startVoiceListening(forChat: Boolean = false) {
@@ -535,7 +601,7 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
             is AssistantAction.Scroll -> {
                 if (!AccessibilityBridge.isConnected.value) {
                     "Bedienungshilfe ist nicht aktiviert."
-                } else if (AccessibilityBridge.performScroll(action.forward)) {
+                } else if (AccessibilityBridge.performScroll(action.forward, action.steps)) {
                     if (action.forward) "Nach unten gescrollt." else "Nach oben gescrollt."
                 } else {
                     "Kein scrollbarer Bereich gefunden."
@@ -567,6 +633,41 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     "Kein passendes Element „${action.targetText}“ auf dem Bildschirm gefunden."
                 }
+            }
+            is AssistantAction.HighlightText -> {
+                if (!AccessibilityBridge.isConnected.value) {
+                    "Bedienungshilfe ist nicht aktiviert. Bitte zuerst einschalten."
+                } else {
+                    if (!OverlayStateBridge.isOverlayActive.value && _permissions.value.overlayGranted) {
+                        FloatingAssistantService.start(appContext, uiState.value.settings.floatingDotSizeDp)
+                    }
+                    val match = AccessibilityBridge.highlightTextOnScreen(action.targetText)
+                    if (match != null) {
+                        "Text „${match.matchedText}“ auf dem Bildschirm markiert."
+                    } else {
+                        "Kein passender Text „${action.targetText}“ auf dem aktuellen Bildschirm gefunden."
+                    }
+                }
+            }
+            is AssistantAction.HopOnScreen -> {
+                triggerHopAround(action.hops)
+                "aaZar springt auf dem Bildschirm herum."
+            }
+            is AssistantAction.ReadNotifications -> {
+                NotificationBridge.refreshNow()
+                val summary = NotificationBridge.summarizeNotifications()
+                if (uiState.value.settings.ttsResponsesEnabled) {
+                    voiceController.speak(summary)
+                }
+                summary
+            }
+            is AssistantAction.ShowStatistics -> {
+                refreshSystemStatus()
+                val summary = _deviceStats.value.toGermanSummary()
+                if (uiState.value.settings.ttsResponsesEnabled) {
+                    voiceController.speak(summary)
+                }
+                summary
             }
             is AssistantAction.SensitiveActionDraft -> "Wartet auf ausdrückliche Nutzerbestätigung."
         }
@@ -840,5 +941,12 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         val uiTree: String?,
         val analysisState: ScreenAnalysisUiState,
         val apps: List<SupportedAppInfo>
+    )
+
+    private data class InsightsSlice(
+        val notifConnected: Boolean,
+        val notifications: List<DeviceNotificationItem>,
+        val stats: DeviceStatsSummary,
+        val highlighted: String?
     )
 }

@@ -67,41 +67,16 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import android.view.animation.AccelerateDecelerateInterpolator
+import com.example.notifications.NotificationBridge
+import com.example.system.AppUsageStatsProvider
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
-
-sealed interface OverlayCommandEvent {
-    data object EmergencyStopAll : OverlayCommandEvent
-    data object OpenVoiceAssistant : OverlayCommandEvent
-    data object OpenChatAssistant : OverlayCommandEvent
-    data object OpenScreenContext : OverlayCommandEvent
-    data object OverlayDisabledByUser : OverlayCommandEvent
-}
-
-object OverlayStateBridge {
-    private val _isOverlayActive = MutableStateFlow(false)
-    val isOverlayActive: StateFlow<Boolean> = _isOverlayActive.asStateFlow()
-
-    private val _statusLabel = MutableStateFlow("Bereit")
-    val statusLabel: StateFlow<String> = _statusLabel.asStateFlow()
-
-    private val _events = MutableSharedFlow<OverlayCommandEvent>(extraBufferCapacity = 8)
-    val events = _events.asSharedFlow()
-
-    fun setOverlayActive(active: Boolean) {
-        _isOverlayActive.value = active
-    }
-
-    fun updateStatus(label: String) {
-        _statusLabel.value = label
-    }
-
-    fun emitEvent(event: OverlayCommandEvent) {
-        _events.tryEmit(event)
-    }
-}
+import kotlin.math.sin
+import kotlin.random.Random
 
 /**
  * Floating electric-blue dot over other apps (SYSTEM_ALERT_WINDOW).
@@ -138,6 +113,10 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
     private var ttsReady = false
     private var isListening = false
     private var activeAiJob: Job? = null
+    private var hopJob: Job? = null
+    private var hopAnimator: ValueAnimator? = null
+    private var highlightOverlayView: FrameLayout? = null
+    private var highlightClearRunnable: Runnable? = null
     private var pendingSensitiveAction: AiInterpretationResult? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -157,6 +136,11 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                 .collect { modelName ->
                     geminiChatService.setPreferredModel(modelName)
                 }
+        }
+        serviceScope.launch {
+            OverlayStateBridge.visualEffects.collect { effect ->
+                handleVisualEffect(effect)
+            }
         }
     }
 
@@ -214,6 +198,9 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
     override fun onDestroy() {
         stopInlineMic()
         activeAiJob?.cancel()
+        hopJob?.cancel()
+        hopAnimator?.cancel()
+        clearScreenHighlight()
         runCatching {
             textToSpeech?.stop()
             textToSpeech?.shutdown()
@@ -665,6 +652,39 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         )
         panel.addView(navRow)
 
+        // Extra Quick Row: Herumspringen + Mitteilungen
+        val smartRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+            }
+        }
+
+        smartRow.addView(
+            createCompactButton("Herumspringen", "#FF162032", "#FF38BDF8") {
+                OverlayStateBridge.emitVisualEffect(OverlayVisualEffect.HopAround(hops = 6))
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(3)
+            }
+        )
+
+        smartRow.addView(
+            createCompactButton("Mitteilungen", "#FF162032", "#FF22D3EE") {
+                NotificationBridge.refreshNow()
+                val summary = NotificationBridge.summarizeNotifications()
+                showResponseText("aaZar:\n$summary")
+                speakIfReady(summary)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(3)
+            }
+        )
+        panel.addView(smartRow)
+
         // Deactivate Overlay Button
         panel.addView(
             createMenuButton("Punkt ausblenden", "#FF1E293B", "#FF94A3B8") {
@@ -789,7 +809,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             }
             is AssistantAction.Scroll -> {
                 if (!AccessibilityBridge.isConnected.value) "Bedienungshilfe ist nicht aktiviert."
-                else if (AccessibilityBridge.performScroll(action.forward)) {
+                else if (AccessibilityBridge.performScroll(action.forward, action.steps)) {
                     if (action.forward) "Nach unten gescrollt." else "Nach oben gescrollt."
                 } else "Kein scrollbarer Bereich gefunden."
             }
@@ -810,6 +830,37 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                 else if (AccessibilityBridge.clickNodeByText(action.targetText)) {
                     "Element „${action.targetText}“ angetippt."
                 } else "Element „${action.targetText}“ nicht gefunden."
+            }
+            is AssistantAction.HighlightText -> {
+                if (!AccessibilityBridge.isConnected.value) {
+                    "Bedienungshilfe ist nicht aktiviert."
+                } else {
+                    val match = AccessibilityBridge.highlightTextOnScreen(action.targetText)
+                    if (match != null) {
+                        "Text „${match.matchedText}“ auf dem Bildschirm markiert."
+                    } else {
+                        "Kein passender Text „${action.targetText}“ auf dem Bildschirm gefunden."
+                    }
+                }
+            }
+            is AssistantAction.HopOnScreen -> {
+                OverlayStateBridge.emitVisualEffect(OverlayVisualEffect.HopAround(action.hops))
+                "aaZar springt über den Bildschirm."
+            }
+            is AssistantAction.ReadNotifications -> {
+                NotificationBridge.refreshNow()
+                NotificationBridge.summarizeNotifications()
+            }
+            is AssistantAction.ShowStatistics -> {
+                NotificationBridge.refreshNow()
+                val appsCount = PermissionChecker.queryLaunchableApps(this).size
+                val stats = AppUsageStatsProvider.collectSummary(
+                    context = this,
+                    totalAaZarCommandsCount = chatHistory.size,
+                    installedAppsCount = appsCount,
+                    activeNotificationsCount = NotificationBridge.activeNotifications.value.size
+                )
+                stats.toGermanSummary()
             }
             is AssistantAction.SensitiveActionDraft -> "Wartet auf Bestätigung."
         }
@@ -912,6 +963,11 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
     private fun executeEmergencyStop() {
         activeAiJob?.cancel()
         activeAiJob = null
+        hopJob?.cancel()
+        hopJob = null
+        hopAnimator?.cancel()
+        hopAnimator = null
+        clearScreenHighlight()
         pendingSensitiveAction = null
         confirmContainer?.visibility = View.GONE
         stopInlineMic()
@@ -922,6 +978,149 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         OverlayStateBridge.updateStatus("Gestoppt")
         OverlayStateBridge.emitEvent(OverlayCommandEvent.EmergencyStopAll)
         showResponseText("Alle laufenden Aktionen wurden gestoppt.")
+    }
+
+    private fun handleVisualEffect(effect: OverlayVisualEffect) {
+        if (!::windowManager.isInitialized || rootContainer == null) return
+        when (effect) {
+            is OverlayVisualEffect.HopAround -> startHopSequence(effect.hops)
+            is OverlayVisualEffect.HopToPoint -> {
+                hopJob?.cancel()
+                animateDotTo(effect.xPx.toInt(), effect.yPx.toInt(), arcHeightDp = 42)
+                effect.statusHint?.let { hint ->
+                    OverlayStateBridge.updateStatus(hint)
+                }
+            }
+            is OverlayVisualEffect.HighlightRect -> showScreenHighlight(effect)
+            OverlayVisualEffect.ClearHighlight -> clearScreenHighlight()
+        }
+    }
+
+    private fun startHopSequence(hops: Int) {
+        hopJob?.cancel()
+        collapseMenu()
+        OverlayStateBridge.updateStatus("Springt…")
+        val (screenW, screenH) = screenDimensions()
+        val dotPx = dp(dotSizeDp)
+        val minX = dp(16)
+        val maxX = (screenW - dotPx - dp(16)).coerceAtLeast(minX + 1)
+        val minY = dp(80)
+        val maxY = (screenH - dotPx - dp(90)).coerceAtLeast(minY + 1)
+
+        hopJob = serviceScope.launch {
+            try {
+                val safeHops = hops.coerceIn(2, 10)
+                repeat(safeHops) { index ->
+                    val targetX = Random.nextInt(minX, maxX)
+                    val targetY = Random.nextInt(minY, maxY)
+                    animateDotTo(targetX, targetY, arcHeightDp = 56)
+                    delay(if (index == safeHops - 1) 400L else 430L)
+                }
+                OverlayStateBridge.updateStatus("Bereit")
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
+    }
+
+    private fun animateDotTo(rawTargetX: Int, rawTargetY: Int, arcHeightDp: Int) {
+        val params = layoutParams ?: return
+        val container = rootContainer ?: return
+        val (screenW, screenH) = screenDimensions()
+        val dotPx = dp(dotSizeDp)
+        val targetX = rawTargetX.coerceIn(dp(8), (screenW - dotPx - dp(8)).coerceAtLeast(dp(8)))
+        val targetY = rawTargetY.coerceIn(dp(48), (screenH - dotPx - dp(48)).coerceAtLeast(dp(48)))
+        val startX = params.x
+        val startY = params.y
+        val arcPx = dp(arcHeightDp)
+
+        hopAnimator?.cancel()
+        hopAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 360L
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener { anim ->
+                val t = anim.animatedValue as Float
+                val bounceOffset = (sin(t * Math.PI) * arcPx).toInt()
+                params.x = (startX + ((targetX - startX) * t)).toInt()
+                params.y = ((startY + ((targetY - startY) * t)).toInt() - bounceOffset)
+                    .coerceIn(dp(24), (screenH - dotPx - dp(24)).coerceAtLeast(dp(24)))
+                runCatching { windowManager.updateViewLayout(container, params) }
+            }
+            start()
+        }
+    }
+
+    private fun showScreenHighlight(effect: OverlayVisualEffect.HighlightRect) {
+        clearScreenHighlight()
+        val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val pad = dp(6)
+        val width = (effect.right - effect.left + pad * 2).coerceAtLeast(dp(64))
+        val height = (effect.bottom - effect.top + pad * 2).coerceAtLeast(dp(38))
+        val x = (effect.left - pad).coerceAtLeast(0)
+        val y = (effect.top - pad).coerceAtLeast(0)
+
+        val overlayBox = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#3322D3EE"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(3), Color.parseColor("#FF22D3EE"))
+            }
+        }
+
+        val tagView = TextView(this).apply {
+            text = "aaZar: ${effect.label.take(28)}"
+            setTextColor(Color.parseColor("#FF06080D"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF22D3EE"))
+                cornerRadius = dp(8).toFloat()
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            )
+        }
+        overlayBox.addView(tagView)
+
+        val params = WindowManager.LayoutParams(
+            width,
+            height,
+            windowType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            this.x = x
+            this.y = y
+        }
+
+        runCatching {
+            windowManager.addView(overlayBox, params)
+            highlightOverlayView = overlayBox
+            val runnable = Runnable { clearScreenHighlight() }
+            highlightClearRunnable = runnable
+            mainHandler.postDelayed(runnable, 4500L)
+        }
+    }
+
+    private fun clearScreenHighlight() {
+        highlightClearRunnable?.let { mainHandler.removeCallbacks(it) }
+        highlightClearRunnable = null
+        highlightOverlayView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        highlightOverlayView = null
     }
 
     private fun showResponseText(text: String) {

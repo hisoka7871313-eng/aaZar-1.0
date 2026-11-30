@@ -3,6 +3,7 @@
     <string name="app_pronunciation">asa</string>
     <string name="accessibility_service_label">aaZar Bedienungshilfe</string>
     <string name="accessibility_service_description">Ermöglicht aaZar auf ausdrücklichen Befehl des Nutzers Tippen, Wischen, Scrollen, Zurück/Home sowie das Bedienen zugänglicher Elemente. Sensible oder wichtige Aktionen erfordern immer eine explizite Bestätigung.</string>
+    <string name="notification_listener_label">aaZar Benachrichtigungsprüfung</string>
 
     <string name="nav_home">Startseite</string>
     <string name="nav_chat">Chat</string>

@@ -472,9 +472,12 @@ fun AaZarApp(
                                 onSubmitCommand = { viewModel.submitCommand(it) },
                                 onExecuteAction = { viewModel.executeActionDirectly(it) },
                                 onToggleOverlay = { viewModel.toggleFloatingDot(it) },
+                                onCheckNotifications = { viewModel.checkNotificationsNow() },
+                                onTriggerHopAround = { viewModel.triggerHopAround() },
                                 onOpenChatTab = { navigateToTab(MainActivity.DESTINATION_CHAT) },
                                 onOpenVoiceTab = { navigateToTab(MainActivity.DESTINATION_VOICE) },
                                 onOpenScreenTab = { navigateToTab(MainActivity.DESTINATION_SCREEN) },
+                                onOpenHistoryTab = { navigateToTab(MainActivity.DESTINATION_HISTORY) },
                                 onOpenSettingsTab = { navigateToTab(MainActivity.DESTINATION_SETTINGS) },
                                 onEmergencyStopAll = { viewModel.emergencyStopAll() }
                             )
@@ -532,6 +535,12 @@ fun AaZarApp(
                             HistoryScreen(
                                 history = state.history,
                                 saveHistoryEnabled = state.settings.saveCommandHistory,
+                                deviceStats = state.deviceStats,
+                                notifications = state.deviceNotifications,
+                                notificationListenerEnabled = state.permissions.notificationListenerEnabled,
+                                onOpenUsageStatsSettings = { PermissionChecker.openUsageStatsSettings(context) },
+                                onOpenNotificationListenerSettings = { PermissionChecker.openNotificationListenerSettings(context) },
+                                onRefreshStats = { viewModel.refreshSystemStatus() },
                                 onDeleteEntry = { viewModel.deleteHistoryEntry(it) },
                                 onClearAll = { viewModel.clearAllHistory() }
                             )
@@ -551,6 +560,8 @@ fun AaZarApp(
                                 },
                                 onOpenOverlaySettings = { PermissionChecker.openOverlaySettings(context) },
                                 onOpenAccessibilitySettings = { PermissionChecker.openAccessibilitySettings(context) },
+                                onOpenNotificationListenerSettings = { PermissionChecker.openNotificationListenerSettings(context) },
+                                onOpenUsageStatsSettings = { PermissionChecker.openUsageStatsSettings(context) },
                                 onToggleOverlay = { viewModel.toggleFloatingDot(it) },
                                 onDotSizeChange = { viewModel.setFloatingDotSize(it) },
                                 onToggleTts = { viewModel.setTtsEnabled(it) },
