@@ -12,6 +12,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Restore Firebase config and check files
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          FIREBASE_APPLET_CONFIG_XML: ${{ secrets.FIREBASE_APPLET_CONFIG_XML }}
+        run: |
+          if [ ! -s app/google-services.json ] && [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+          fi
+          if [ ! -s app/google-services.json ]; then
+            echo "::error::app/google-services.json fehlt! Bitte in GitHub unter Settings -> Secrets and variables -> Actions das Secret GOOGLE_SERVICES_JSON anlegen."
+            exit 1
+          fi
+          if [ ! -s app/src/main/res/values/firebase_applet_config.xml ] && [ -n "$FIREBASE_APPLET_CONFIG_XML" ]; then
+            printf '%s\n' "$FIREBASE_APPLET_CONFIG_XML" > app/src/main/res/values/firebase_applet_config.xml
+          fi
+          if [ ! -s app/src/main/res/values/firebase_applet_config.xml ]; then
+            echo "::error::app/src/main/res/values/firebase_applet_config.xml fehlt (reCAPTCHA Site Key für App Check)."
+            exit 1
+          fi
+          if [ ! -f .env.example ]; then
+            touch .env.example
+          fi
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -23,33 +46,37 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Prepare debug keystore and env
+      - name: Prepare Release Keystore
+        env:
+          UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+          INPUT_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          INPUT_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          if [ -f debug.keystore.base64 ] && [ ! -s debug.keystore ]; then
-            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || true
-          fi
-          if [ ! -s debug.keystore ]; then
+          STORE_PW="${INPUT_STORE_PASSWORD:-aaZarUpload2026}"
+          KEY_PW="${INPUT_KEY_PASSWORD:-$STORE_PW}"
+          if [ -n "$UPLOAD_KEYSTORE_BASE64" ]; then
+            printf '%s' "$UPLOAD_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > my-upload-key.jks
+          else
             keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
+              -keystore my-upload-key.jks \
+              -storepass "$STORE_PW" \
+              -alias upload \
+              -keypass "$KEY_PW" \
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+              -dname "CN=aaZar,O=aaZar,C=DE"
           fi
-          if [ ! -f .env.example ]; then
-            touch .env.example
-          fi
-          test -s debug.keystore
+          echo "KEYSTORE_PATH=$PWD/my-upload-key.jks" >> "$GITHUB_ENV"
+          echo "STORE_PASSWORD=$STORE_PW" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$KEY_PW" >> "$GITHUB_ENV"
 
-      - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon
+      - name: Build Release APK
+        run: gradle :app:assembleRelease --no-daemon
 
-      - name: Upload aaZar APK Artifact
+      - name: Upload aaZar Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: aazar-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: aazar-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
