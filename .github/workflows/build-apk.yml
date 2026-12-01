@@ -17,18 +17,81 @@ jobs:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           FIREBASE_APPLET_CONFIG_XML: ${{ secrets.FIREBASE_APPLET_CONFIG_XML }}
         run: |
-          if [ ! -s app/google-services.json ] && [ -n "$GOOGLE_SERVICES_JSON" ]; then
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "app/google-services.json aus GitHub Secret GOOGLE_SERVICES_JSON geladen."
           fi
           if [ ! -s app/google-services.json ]; then
             echo "::error::app/google-services.json fehlt! Bitte in GitHub unter Settings -> Secrets and variables -> Actions das Secret GOOGLE_SERVICES_JSON anlegen."
             exit 1
           fi
-          if ! grep -q '"client_type"[[:space:]]*:[[:space:]]*3' app/google-services.json; then
-            echo "::error::In app/google-services.json fehlt der Google Sign-In Web-Client (client_type: 3 / default_web_client_id). Bitte exakt die aktuelle app/google-services.json aus AI Studio in das GitHub Secret GOOGLE_SERVICES_JSON kopieren."
-            exit 1
-          fi
-          if [ ! -s app/src/main/res/values/firebase_applet_config.xml ] && [ -n "$FIREBASE_APPLET_CONFIG_XML" ]; then
+          python3 - <<'PY'
+          import json, sys
+
+          path = "app/google-services.json"
+          try:
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+          except Exception as e:
+              print(f"::error::app/google-services.json ist kein gueltiges JSON ({e}).")
+              sys.exit(1)
+
+          pinfo = data.get("project_info", {})
+          proj_id = pinfo.get("project_id", "")
+          proj_num = str(pinfo.get("project_number", ""))
+          clients = data.get("client", [])
+          if not clients:
+              print("::error::app/google-services.json enthaelt keinen client-Eintrag.")
+              sys.exit(1)
+
+          c0 = clients[0]
+          pkg = c0.get("client_info", {}).get("android_client_info", {}).get("package_name", "")
+          oauth = c0.setdefault("oauth_client", [])
+          has_web = any(c.get("client_type") == 3 for c in oauth)
+          has_android = any(
+              c.get("client_type") == 1 and
+              c.get("android_info", {}).get("certificate_hash", "").lower() == "7a81272405974a97b685bc05e808b611984d6ca3"
+              for c in oauth
+          )
+
+          changed = False
+          if proj_num == "359071894328" or proj_id == "gen-lang-client-0358533948":
+              if not has_android:
+                  oauth.append({
+                      "client_id": "359071894328-9djq0j8mg3gqbsb2fh7gp753j92j89s2.apps.googleusercontent.com",
+                      "client_type": 1,
+                      "android_info": {
+                          "package_name": pkg or "com.aistudio.aazar.vqrtxm",
+                          "certificate_hash": "7a81272405974a97b685bc05e808b611984d6ca3"
+                      }
+                  })
+                  changed = True
+              if not has_web:
+                  oauth.append({
+                      "client_id": "359071894328-cdvd5to97gvomvcjj2g49vpmvdbdbms2.apps.googleusercontent.com",
+                      "client_type": 3
+                  })
+                  changed = True
+                  has_web = True
+              svc = c0.setdefault("services", {}).setdefault("appinvite_service", {}).setdefault("other_platform_oauth_client", [])
+              if not any(c.get("client_type") == 3 for c in svc):
+                  svc.append({
+                      "client_id": "359071894328-cdvd5to97gvomvcjj2g49vpmvdbdbms2.apps.googleusercontent.com",
+                      "client_type": 3
+                  })
+                  changed = True
+
+          if changed:
+              with open(path, "w", encoding="utf-8") as f:
+                  json.dump(data, f, indent=2)
+              print("Fehlender Google Sign-In OAuth-Eintrag (client_type 3) automatisch ergaenzt.")
+
+          print(f"Firebase-Diagnose: project_id={proj_id}, package={pkg}, has_client_type_3={has_web}")
+          if not has_web:
+              print("::error::In app/google-services.json fehlt client_type 3 (default_web_client_id) fuer dieses Firebase-Projekt.")
+              sys.exit(1)
+          PY
+          if [ -n "$FIREBASE_APPLET_CONFIG_XML" ]; then
             printf '%s\n' "$FIREBASE_APPLET_CONFIG_XML" > app/src/main/res/values/firebase_applet_config.xml
           fi
           if [ ! -s app/src/main/res/values/firebase_applet_config.xml ]; then
