@@ -144,6 +144,8 @@ fun signOutUser(
 
 private fun getDefaultWebClientId(context: Context): String? {
     val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+        .takeIf { it != 0 }
+        ?: context.resources.getIdentifier("default_web_client_id", "string", "com.example")
     if (resId == 0) return null
     return runCatching { context.getString(resId) }.getOrNull()?.takeIf { it.isNotBlank() }
 }

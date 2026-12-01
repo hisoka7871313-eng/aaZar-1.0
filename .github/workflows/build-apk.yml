@@ -24,11 +24,15 @@ jobs:
             echo "::error::app/google-services.json fehlt! Bitte in GitHub unter Settings -> Secrets and variables -> Actions das Secret GOOGLE_SERVICES_JSON anlegen."
             exit 1
           fi
+          if ! grep -q '"client_type"[[:space:]]*:[[:space:]]*3' app/google-services.json; then
+            echo "::error::In app/google-services.json fehlt der Google Sign-In Web-Client (client_type: 3 / default_web_client_id). Bitte exakt die aktuelle app/google-services.json aus AI Studio in das GitHub Secret GOOGLE_SERVICES_JSON kopieren."
+            exit 1
+          fi
           if [ ! -s app/src/main/res/values/firebase_applet_config.xml ] && [ -n "$FIREBASE_APPLET_CONFIG_XML" ]; then
             printf '%s\n' "$FIREBASE_APPLET_CONFIG_XML" > app/src/main/res/values/firebase_applet_config.xml
           fi
           if [ ! -s app/src/main/res/values/firebase_applet_config.xml ]; then
-            echo "::error::app/src/main/res/values/firebase_applet_config.xml fehlt (reCAPTCHA Site Key für App Check)."
+            echo "::error::app/src/main/res/values/firebase_applet_config.xml fehlt (reCAPTCHA Site Key & Firestore-ID)."
             exit 1
           fi
           if [ ! -f .env.example ]; then
@@ -46,12 +50,15 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Prepare Release Keystore
+      - name: Prepare Keystores
         env:
           UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
           INPUT_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           INPUT_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          fi
           STORE_PW="${INPUT_STORE_PASSWORD:-aaZarUpload2026}"
           KEY_PW="${INPUT_KEY_PASSWORD:-$STORE_PW}"
           if [ -n "$UPLOAD_KEYSTORE_BASE64" ]; then
@@ -71,10 +78,17 @@ jobs:
           echo "STORE_PASSWORD=$STORE_PW" >> "$GITHUB_ENV"
           echo "KEY_PASSWORD=$KEY_PW" >> "$GITHUB_ENV"
 
-      - name: Build Release APK
-        run: gradle :app:assembleRelease --no-daemon
+      - name: Build Debug & Release APKs
+        run: gradle :app:assembleDebug :app:assembleRelease --no-daemon
 
-      - name: Upload aaZar Release APK Artifact
+      - name: Upload aaZar Debug APK (Firebase SHA-1)
+        uses: actions/upload-artifact@v4
+        with:
+          name: aazar-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload aaZar Release APK
         uses: actions/upload-artifact@v4
         with:
           name: aazar-release-apk
