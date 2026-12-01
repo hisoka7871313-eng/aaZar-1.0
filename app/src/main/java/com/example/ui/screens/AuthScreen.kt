@@ -222,9 +222,9 @@ fun AuthScreen(
                             errorMessage = msg
                         },
                         scope = scope,
-                        onAuthCancelled = {
+                        onAuthCancelled = { cancelMsg ->
                             isLoadingButton = false
-                            errorMessage = "Google-Anmeldung wurde abgebrochen (oder die App-Signatur dieser APK stimmt nicht mit Firebase überein)."
+                            errorMessage = cancelMsg
                         }
                     )
                 },

@@ -3,6 +3,8 @@ package com.example.ui.auth
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
@@ -11,6 +13,7 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
+import java.security.MessageDigest
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -86,7 +89,7 @@ fun onGoogleSignInClicked(
     onAuthSuccess: () -> Unit,
     onAuthError: (String) -> Unit,
     scope: CoroutineScope,
-    onAuthCancelled: () -> Unit = {}
+    onAuthCancelled: (String) -> Unit = {}
 ) {
     val clientId = getDefaultWebClientId(context)
     if (clientId == null) {
@@ -117,14 +120,24 @@ fun onGoogleSignInClicked(
                 onAuthError("Unerwarteter Anmeldetyp erhalten (${cred.type}).")
             }
         } catch (e: GetCredentialCancellationException) {
-            Log.w("Auth", "Google Sign-In flow cancelled or rejected: ${e.message}", e)
-            onAuthCancelled()
+            val sha1 = getAppSigningSha1(context) ?: "unbekannt"
+            val detail = e.errorMessage?.toString()?.takeIf { it.isNotBlank() } ?: e.message ?: "abgebrochen"
+            Log.w("Auth", "Google Sign-In flow cancelled or rejected ($detail), sha1=$sha1", e)
+            onAuthCancelled(
+                "Google-Anmeldung abgebrochen ($detail).\nAPK SHA-1: $sha1"
+            )
         } catch (e: NoCredentialException) {
-            Log.w("Auth", "No Google credential available: ${e.message}", e)
-            onAuthError("Kein passendes Google-Konto gefunden oder APK-Signatur nicht autorisiert.")
+            val sha1 = getAppSigningSha1(context) ?: "unbekannt"
+            Log.w("Auth", "No Google credential available: ${e.message}, sha1=$sha1", e)
+            onAuthError(
+                "Kein passendes Google-Konto oder SHA-1 nicht in Firebase hinterlegt.\nAPK SHA-1: $sha1"
+            )
         } catch (e: GetCredentialException) {
-            Log.e("Auth", "CredentialManager error (${e.type}): ${e.message}", e)
-            onAuthError("Google Sign-In Fehler (${e.type}): ${e.localizedMessage ?: e.message ?: "Unbekannt"}")
+            val sha1 = getAppSigningSha1(context) ?: "unbekannt"
+            Log.e("Auth", "CredentialManager error (${e.type}): ${e.message}, sha1=$sha1", e)
+            onAuthError(
+                "Google Sign-In Fehler (${e.type}): ${e.errorMessage ?: e.localizedMessage ?: "Unbekannt"}\nAPK SHA-1: $sha1"
+            )
         } catch (e: Exception) {
             Log.e("Auth", "Google Sign-In failed", e)
             onAuthError("Anmeldung fehlgeschlagen: ${e.localizedMessage ?: e.javaClass.simpleName}")
@@ -170,3 +183,18 @@ private fun getDefaultWebClientId(context: Context): String? {
     if (resId == 0) return null
     return runCatching { context.getString(resId) }.getOrNull()?.takeIf { it.isNotBlank() }
 }
+
+@Suppress("DEPRECATION")
+private fun getAppSigningSha1(context: Context): String? = runCatching {
+    val pm = context.packageManager
+    val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        val signers = info.signingInfo?.apkContentsSigners ?: info.signingInfo?.signingCertificateHistory
+        signers?.firstOrNull()?.toByteArray()
+    } else {
+        val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+        info.signatures?.firstOrNull()?.toByteArray()
+    } ?: return null
+    val digest = MessageDigest.getInstance("SHA-1").digest(certBytes)
+    digest.joinToString(":") { "%02X".format(it) }
+}.getOrNull()
