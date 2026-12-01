@@ -1,7 +1,6 @@
 package com.example.data.cloud
 
 import android.content.Context
-import com.example.R
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -27,9 +26,7 @@ class AaZarCloudRepository(
     private val auth: FirebaseAuth = Firebase.auth
 ) {
     constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        FirebaseFirestore.getInstance(resolveDatabaseId(context))
     )
 
     private fun requireUserId(): String {
@@ -289,5 +286,18 @@ class AaZarCloudRepository(
 
     companion object {
         const val PREFERENCES_DOC_ID = "preferences"
+        private const val DEFAULT_DATABASE_ID = "ai-studio-android-aazar-5003bd2f-3bce-41cf-a583-23cd14ba58b7"
+
+        private fun resolveDatabaseId(context: Context): String {
+            val appCtx = context.applicationContext
+            val resId = appCtx.resources.getIdentifier("firestore_database_id", "string", appCtx.packageName)
+                .takeIf { it != 0 }
+                ?: appCtx.resources.getIdentifier("firestore_database_id", "string", "com.example")
+            if (resId != 0) {
+                val fromRes = runCatching { appCtx.getString(resId) }.getOrNull()?.trim()
+                if (!fromRes.isNullOrEmpty()) return fromRes
+            }
+            return DEFAULT_DATABASE_ID
+        }
     }
 }

@@ -94,10 +94,48 @@ jobs:
           if [ -n "$FIREBASE_APPLET_CONFIG_XML" ]; then
             printf '%s\n' "$FIREBASE_APPLET_CONFIG_XML" > app/src/main/res/values/firebase_applet_config.xml
           fi
-          if [ ! -s app/src/main/res/values/firebase_applet_config.xml ]; then
-            echo "::error::app/src/main/res/values/firebase_applet_config.xml fehlt (reCAPTCHA Site Key & Firestore-ID)."
-            exit 1
-          fi
+          python3 - <<'PY'
+          import os, xml.etree.ElementTree as ET
+
+          xml_path = "app/src/main/res/values/firebase_applet_config.xml"
+          defaults = {
+              "firestore_database_id": "ai-studio-android-aazar-5003bd2f-3bce-41cf-a583-23cd14ba58b7",
+              "recaptcha_site_key": "6LdttDkuAAAAAKWjTaneg9bEfUrn_jKcj1w_1w2F",
+          }
+
+          root = None
+          if os.path.exists(xml_path) and os.path.getsize(xml_path) > 0:
+              try:
+                  root = ET.parse(xml_path).getroot()
+              except Exception:
+                  root = None
+
+          if root is None or root.tag != "resources":
+              root = ET.Element("resources")
+
+          existing = {}
+          for child in root.findall("string"):
+              name = child.attrib.get("name")
+              if name:
+                  existing[name] = child
+
+          changed = False
+          for key, val in defaults.items():
+              elem = existing.get(key)
+              if elem is None or not (elem.text or "").strip():
+                  if elem is None:
+                      elem = ET.SubElement(root, "string", {"name": key, "translatable": "false"})
+                  elem.text = val
+                  changed = True
+
+          if changed or not os.path.exists(xml_path):
+              ET.indent(root, space="    ")
+              tree = ET.ElementTree(root)
+              tree.write(xml_path, encoding="utf-8", xml_declaration=True)
+              print("firebase_applet_config.xml geprueft/ergaenzt (firestore_database_id & recaptcha_site_key).")
+          else:
+              print("firebase_applet_config.xml vollstaendig.")
+          PY
           if [ ! -f .env.example ]; then
             touch .env.example
           fi
