@@ -24,16 +24,27 @@ class PlaceholderAiRepository : AiRepository {
         _connectionStatus.value = _connectionStatus.value.copy(modelName = modelName)
     }
 
-    override fun streamChat(history: List<ChatTurn>, userMessage: String): Flow<String> = flow {
+    override fun streamChat(
+        history: List<ChatTurn>,
+        userMessage: String,
+        userContext: AiUserContext
+    ): Flow<String> = flow {
         delay(120)
-        emit("[Vorschau-Antwort] $userMessage")
+        val greetingPrefix = if (userContext.userDisplayName.isNotBlank()) {
+            "Hey ${userContext.userDisplayName}! "
+        } else ""
+        val memoryHint = if (userContext.memories.isNotEmpty()) {
+            " (${userContext.memories.size} gespeicherte Erinnerungen aktiv)"
+        } else ""
+        emit("[Vorschau-Antwort] $greetingPrefix$userMessage$memoryHint")
     }
 
     override suspend fun interpretCommand(
         commandText: String,
-        activeScreenSummary: String?
+        activeScreenSummary: String?,
+        userContext: AiUserContext
     ): AiInterpretationResult {
-        delay(220)
+        delay(180)
         val trimmed = commandText.trim()
         val normalized = trimmed.lowercase(Locale.GERMAN)
             .removePrefix("aazar")
@@ -45,20 +56,244 @@ class PlaceholderAiRepository : AiRepository {
             return sensitive
         }
 
-        // 2. Clear screen projection
+        // 2. Save memory explicitly ("merk dir ...", "vergiss nicht ...")
+        if (normalized.startsWith("merk dir ") || normalized.startsWith("merke dir ") ||
+            normalized.startsWith("speicher dir ") || normalized.startsWith("vergiss nicht ")
+        ) {
+            val fact = trimmed
+                .replaceFirst(Regex("^(?:[aA]a[zZ]ar[,:]?\\s*|[aA]sa[,:]?\\s*)?"), "")
+                .replaceFirst(Regex("(?i)^(?:merk(?:e)?\\s+dir|speicher(?:e)?\\s+dir|vergiss\\s+nicht)[,:]?\\s*(?:dass\\s+)?"), "")
+                .trim()
+                .ifBlank { trimmed }
+            val category = if (normalized.contains("mag ") || normalized.contains("lieblings")) "VORLIEBE" else "FAKT"
+            return AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "Alles klar, das habe ich mir dauerhaft gemerkt: „$fact“.",
+                proposedAction = AssistantAction.SaveMemory(content = fact, category = category),
+                isSensitive = false,
+                thoughtSummary = "Der Nutzer möchte eine persönliche Information langfristig speichern.",
+                rememberedFact = fact,
+                rememberedCategory = category,
+                isPlaceholder = true
+            )
+        }
+
+        // 3. Flashlight
+        if (normalized.contains("taschenlampe") || normalized.contains("licht an") || normalized.contains("licht aus") ||
+            normalized.contains("mach mal hell")
+        ) {
+            val enable = when {
+                Regex("\\b(?:aus|weg)\\b").containsMatchIn(normalized) -> false
+                Regex("\\b(?:an|ein|hell)\\b").containsMatchIn(normalized) -> true
+                else -> null
+            }
+            val label = when (enable) {
+                true -> "Ich schalte die Taschenlampe ein."
+                false -> "Ich schalte die Taschenlampe wieder aus."
+                null -> "Ich schalte die Taschenlampe um."
+            }
+            return AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = label,
+                proposedAction = AssistantAction.ToggleFlashlight(enable = enable),
+                isSensitive = false,
+                thoughtSummary = "Kamera-LED/Taschenlampe soll direkt auf Hardware-Ebene geschaltet werden.",
+                isPlaceholder = true
+            )
+        }
+
+        // 4. Device Health
+        if (Regex("\\b(?:akku|akkustand|batterie|speicher|speicherplatz|arbeitsspeicher|gerätestatus|systemstatus|ram)\\b")
+                .containsMatchIn(normalized)
+        ) {
+            return AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "Ich prüfe Akku, Arbeitsspeicher, Speicherplatz und Netzstatus deines Geräts.",
+                proposedAction = AssistantAction.ShowDeviceHealth,
+                isSensitive = false,
+                thoughtSummary = "Der Nutzer fragt implizit oder explizit nach Hardware- und Systemwerten.",
+                isPlaceholder = true
+            )
+        }
+
+        // 5. Volume & Media Control
+        if (normalized.contains("lauter") || normalized.contains("leiser") || normalized.contains("stumm") ||
+            normalized.contains("lautlos") || normalized.contains("ton aus") || normalized.contains("maximale lautstärke")
+        ) {
+            val mode = when {
+                normalized.contains("stumm") || normalized.contains("lautlos") || normalized.contains("ton aus") -> "MUTE"
+                normalized.contains("maxim") || normalized.contains("ganz laut") -> "MAX"
+                normalized.contains("leiser") -> "DOWN"
+                else -> "UP"
+            }
+            return AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "Ich passe die Medienlautstärke entsprechend an ($mode).",
+                proposedAction = AssistantAction.AdjustVolume(mode),
+                isSensitive = false,
+                thoughtSummary = "AudioManager-Steuerung für Medienlautstärke erkannt.",
+                isPlaceholder = true
+            )
+        }
+
+        if (normalized.contains("nächster song") || normalized.contains("nächstes lied") || normalized.contains("skip") ||
+            normalized.contains("vorheriger song") || normalized.contains("musik paus") || normalized.contains("musik weiter") ||
+            normalized.contains("wiedergabe paus")
+        ) {
+            val cmd = when {
+                normalized.contains("nächst") || normalized.contains("skip") -> "NEXT"
+                normalized.contains("vorher") || normalized.contains("zurück") -> "PREVIOUS"
+                else -> "PLAY_PAUSE"
+            }
+            return AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "Ich steuere die aktuelle Medienwiedergabe ($cmd).",
+                proposedAction = AssistantAction.MediaControl(cmd),
+                isSensitive = false,
+                thoughtSummary = "Medientaste für laufenden Player erkannt.",
+                isPlaceholder = true
+            )
+        }
+
+        // 6. Timer & Alarm
+        if (normalized.contains("timer") || normalized.contains("countdown")) {
+            val minutes = Regex("(\\d+)\\s*(?:min|minute|minuten)").find(normalized)?.groupValues?.get(1)?.toIntOrNull()
+            val seconds = Regex("(\\d+)\\s*(?:sek|sekunde|sekunden)").find(normalized)?.groupValues?.get(1)?.toIntOrNull()
+            val totalSeconds = when {
+                minutes != null -> minutes * 60
+                seconds != null -> seconds
+                else -> 60
+            }
+            return AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "Ich stelle einen Timer auf $totalSeconds Sekunden.",
+                proposedAction = AssistantAction.SetTimer(totalSeconds, "aaZar Timer"),
+                isSensitive = false,
+                thoughtSummary = "Timer-Dauer aus Sprache extrahiert ($totalSeconds Sekunden).",
+                isPlaceholder = true
+            )
+        }
+
+        if (normalized.contains("wecker")) {
+            val timeMatch = Regex("(\\d{1,2})[:.](\\d{2})").find(normalized)
+            val hourOnly = Regex("(\\d{1,2})\\s*uhr").find(normalized)
+            val hour = timeMatch?.groupValues?.get(1)?.toIntOrNull()
+                ?: hourOnly?.groupValues?.get(1)?.toIntOrNull() ?: 7
+            val minute = timeMatch?.groupValues?.get(2)?.toIntOrNull() ?: 0
+            return AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = String.format("Ich richte den Wecker für %02d:%02d Uhr ein.", hour.coerceIn(0, 23), minute.coerceIn(0, 59)),
+                proposedAction = AssistantAction.SetAlarm(hour.coerceIn(0, 23), minute.coerceIn(0, 59), "aaZar Wecker"),
+                isSensitive = false,
+                thoughtSummary = "Uhrzeit für Android-Wecker erkannt.",
+                isPlaceholder = true
+            )
+        }
+
+        // 7. Calendar & Clipboard & Safe Dial
+        if (normalized.contains("termin") || normalized.contains("kalender")) {
+            val title = trimmed
+                .replaceFirst(Regex("(?i)^(?:erstelle?|trag(?:e)?|mach)\\s+(?:einen?\\s+)?(?:termin|kalendereintrag)\\s*"), "")
+                .trim()
+                .ifBlank { "Neuer Termin" }
+            return AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "Ich bereite den Kalendereintrag „$title“ vor.",
+                proposedAction = AssistantAction.CreateCalendarEvent(title = title, minutesFromNow = 60),
+                isSensitive = false,
+                thoughtSummary = "Kalendereintrag wird über CalendarContract geöffnet.",
+                isPlaceholder = true
+            )
+        }
+
+        if (normalized.contains("zwischenablage") || normalized.startsWith("kopier")) {
+            val copyText = trimmed
+                .replaceFirst(Regex("(?i)^(?:kopiere?|pack(?:e)?)\\s+"), "")
+                .replace(Regex("(?i)\\s+(?:in\\s+die\\s+zwischenablage)$"), "")
+                .trim()
+                .ifBlank { trimmed }
+            return AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "Ich habe „$copyText“ in deine Zwischenablage kopiert.",
+                proposedAction = AssistantAction.CopyToClipboard(copyText),
+                isSensitive = false,
+                thoughtSummary = "Text soll direkt per ClipboardManager kopiert werden.",
+                isPlaceholder = true
+            )
+        }
+
+        if (normalized.startsWith("wähle ") || normalized.startsWith("ruf an ")) {
+            val number = trimmed.replace(Regex("[^0-9+*#]"), "")
+            if (number.length >= 3) {
+                return AiInterpretationResult(
+                    recognizedCommand = trimmed,
+                    assistantReply = "Ich gebe die Nummer $number in das Wählfeld ein (ohne direkt anzurufen).",
+                    proposedAction = AssistantAction.PrepareDial(number),
+                    isSensitive = false,
+                    thoughtSummary = "Sichere ACTION_DIAL-Vorbereitung der Telefonnummer.",
+                    isPlaceholder = true
+                )
+            }
+        }
+
+        // 8. Web / YouTube / Maps / Spotify / Play Store Search
+        if (normalized.contains("youtube") && (normalized.contains("such") || normalized.contains("spiel") || normalized.contains("zeig"))) {
+            val q = trimmed
+                .replaceFirst(Regex("(?i).*(?:youtube|such(?:e)?\\s+(?:auf\\s+youtube\\s+)?nach|spiel(?:e)?)\\s+"), "")
+                .trim().ifBlank { trimmed }
+            return AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "Ich suche auf YouTube nach „$q“.",
+                proposedAction = AssistantAction.OpenWebSearch(q, "YOUTUBE"),
+                isSensitive = false,
+                thoughtSummary = "YouTube-Suche direkt über App/Web-Intent gestartet.",
+                isPlaceholder = true
+            )
+        }
+
+        if (normalized.contains("maps") || normalized.contains("navigier") || normalized.contains("route zu")) {
+            val q = trimmed
+                .replaceFirst(Regex("(?i).*(?:maps|navigier(?:e)?\\s+(?:zu|nach)|route\\s+(?:zu|nach)|such(?:e)?\\s+(?:auf\\s+maps)?)\\s+"), "")
+                .trim().ifBlank { trimmed }
+            return AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "Ich öffne Google Maps für „$q“.",
+                proposedAction = AssistantAction.OpenWebSearch(q, "MAPS"),
+                isSensitive = false,
+                thoughtSummary = "Karten- bzw. Routensuche erkannt.",
+                isPlaceholder = true
+            )
+        }
+
+        if (normalized.startsWith("google ") || normalized.startsWith("such nach ") || normalized.startsWith("suche nach ")) {
+            val q = trimmed
+                .replaceFirst(Regex("(?i)^(?:google|such(?:e)?\\s+nach)\\s+"), "")
+                .trim().ifBlank { trimmed }
+            return AiInterpretationResult(
+                recognizedCommand = trimmed,
+                assistantReply = "Ich suche im Web nach „$q“.",
+                proposedAction = AssistantAction.OpenWebSearch(q, "WEB"),
+                isSensitive = false,
+                thoughtSummary = "Direkte Websuche wird geöffnet.",
+                isPlaceholder = true
+            )
+        }
+
+        // 9. Clear screen projection
         if ((normalized.contains("projektion") || normalized.contains("projizierte")) &&
             (normalized.contains("schließ") || normalized.contains("entfern") ||
                 normalized.contains("ausblend") || normalized.contains("weg"))
         ) {
             return AiInterpretationResult(
                 recognizedCommand = trimmed,
-                assistantReply = "[Vorschau-Antwort] Ich blende die Projektion wieder aus.",
+                assistantReply = "Ich blende die Projektion wieder aus.",
                 proposedAction = AssistantAction.ClearProjection,
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
         }
 
-        // 3. Project image or note onto screen
+        // 10. Project image or note onto screen
         val hasImageWord = Regex("\\b(?:bild|bilder|foto|fotos)\\b").containsMatchIn(normalized)
         if (normalized.contains("projizier") ||
             (hasImageWord && (normalized.contains("bildschirm") || normalized.contains("netz") || normalized.contains("internet")))
@@ -74,26 +309,28 @@ class PlaceholderAiRepository : AiRepository {
             return AiInterpretationResult(
                 recognizedCommand = trimmed,
                 assistantReply = if (isTextNote) {
-                    "[Vorschau-Antwort] Ich projiziere deinen Text direkt auf den Bildschirm."
+                    "Ich projiziere deinen Text direkt auf den Bildschirm."
                 } else {
-                    "[Vorschau-Antwort] Ich suche nach „$query“ im Netz und projiziere das Bild auf deinen Bildschirm."
+                    "Ich suche nach „$query“ im Netz und projiziere das Bild auf deinen Bildschirm."
                 },
                 proposedAction = AssistantAction.ProjectOnScreen(queryOrUrl = query, isTextOnly = isTextNote),
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
         }
 
-        // 4. Insert text into box / field
+        // 11. Insert text into box / field
         parseInsertTextCommand(trimmed, normalized)?.let { insertAction ->
             return AiInterpretationResult(
                 recognizedCommand = trimmed,
-                assistantReply = "[Vorschau-Antwort] Ich füge „${insertAction.textToInsert}“ direkt in das Eingabefeld ein.",
+                assistantReply = "Ich füge „${insertAction.textToInsert}“ direkt in das Eingabefeld ein.",
                 proposedAction = insertAction,
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
         }
 
-        // 5. Direct straight-line movement on screen (NO hopping)
+        // 12. Direct straight-line movement on screen (NO hopping)
         if ((normalized.startsWith("geh ") || normalized.startsWith("gehe ") ||
                 normalized.startsWith("beweg") || normalized.startsWith("zeig auf ") ||
                 normalized.contains("auf meinem bildschirm nach") || normalized.contains("auf dem bildschirm nach")) &&
@@ -106,54 +343,76 @@ class PlaceholderAiRepository : AiRepository {
                 .ifBlank { "mitte" }
             return AiInterpretationResult(
                 recognizedCommand = trimmed,
-                assistantReply = "[Vorschau-Antwort] Ich bewege mich direkt zu „$target“ (ohne herumzuspringen).",
+                assistantReply = "Ich bewege mich direkt zu „$target“ (ohne herumzuspringen).",
                 proposedAction = AssistantAction.MoveDotTo(target = target),
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
         }
 
-        // 6. Safe Android navigation & gesture commands
+        // 13. Long press & Safe Android navigation / gesture commands
         return when {
+            normalized.contains("lange drück") || normalized.contains("gedrückt halt") -> {
+                val target = trimmed
+                    .replaceFirst(Regex("(?i)^.*?(?:auf|element)\\s+"), "")
+                    .replace(Regex("(?i)\\s*(?:lange\\s+drücken|gedrückt\\s+halten)$"), "")
+                    .trim()
+                    .ifBlank { trimmed }
+                AiInterpretationResult(
+                    recognizedCommand = trimmed,
+                    assistantReply = "Ich halte „$target“ auf dem Bildschirm gedrückt.",
+                    proposedAction = AssistantAction.LongPressTarget(target),
+                    isSensitive = false,
+                    isPlaceholder = true
+                )
+            }
+
             normalized.contains("zurück") || normalized == "back" -> AiInterpretationResult(
                 recognizedCommand = trimmed,
-                assistantReply = "[Vorschau-Antwort] Ich navigiere über die Bedienungshilfe einen Schritt zurück.",
+                assistantReply = "Ich navigiere über die Bedienungshilfe einen Schritt zurück.",
                 proposedAction = AssistantAction.NavigateBack,
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
 
             normalized.contains("startbildschirm") || normalized.contains("home") -> AiInterpretationResult(
                 recognizedCommand = trimmed,
-                assistantReply = "[Vorschau-Antwort] Ich wechsle zum Startbildschirm.",
+                assistantReply = "Ich wechsle zum Startbildschirm.",
                 proposedAction = AssistantAction.NavigateHome,
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
 
             normalized.contains("letzte apps") || normalized.contains("verlauf öffnen") || normalized.contains("recents") -> AiInterpretationResult(
                 recognizedCommand = trimmed,
-                assistantReply = "[Vorschau-Antwort] Ich öffne die Übersicht der zuletzt genutzten Apps.",
+                assistantReply = "Ich öffne die Übersicht der zuletzt genutzten Apps.",
                 proposedAction = AssistantAction.NavigateRecents,
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
 
             normalized.contains("benachrichtigung") || normalized.contains("mitteilung") -> AiInterpretationResult(
                 recognizedCommand = trimmed,
-                assistantReply = "[Vorschau-Antwort] Ich prüfe deine aktuellen Benachrichtigungen.",
+                assistantReply = "Ich prüfe deine aktuellen Benachrichtigungen.",
                 proposedAction = AssistantAction.ReadNotifications,
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
 
             normalized.contains("statistik") || normalized.contains("bildschirmzeit") || normalized.contains("nutzungszeit") -> AiInterpretationResult(
                 recognizedCommand = trimmed,
-                assistantReply = "[Vorschau-Antwort] Ich zeige deine App- und Nutzungsstatistiken.",
+                assistantReply = "Ich zeige deine App- und Nutzungsstatistiken.",
                 proposedAction = AssistantAction.ShowStatistics,
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
 
             normalized.contains("spring") || normalized.contains("hüpf") || normalized.contains("herumspring") -> AiInterpretationResult(
                 recognizedCommand = trimmed,
-                assistantReply = "[Vorschau-Antwort] Der blaue Punkt springt über den Bildschirm.",
+                assistantReply = "Der blaue Punkt springt über den Bildschirm.",
                 proposedAction = AssistantAction.HopOnScreen(hops = 6),
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
 
             normalized.contains("markier") || normalized.contains("heb") -> {
@@ -164,30 +423,33 @@ class PlaceholderAiRepository : AiRepository {
                     .ifBlank { "Einstellungen" }
                 AiInterpretationResult(
                     recognizedCommand = trimmed,
-                    assistantReply = "[Vorschau-Antwort] Ich markiere „$target“ auf dem Bildschirm.",
+                    assistantReply = "Ich markiere „$target“ auf dem Bildschirm.",
                     proposedAction = AssistantAction.HighlightText(target),
-                    isSensitive = false
+                    isSensitive = false,
+                    isPlaceholder = true
                 )
             }
 
             normalized.contains("scroll") && (normalized.contains("hoch") || normalized.contains("oben")) -> AiInterpretationResult(
                 recognizedCommand = trimmed,
-                assistantReply = "[Vorschau-Antwort] Ich scrolle auf dem aktuellen Bildschirm nach oben.",
+                assistantReply = "Ich scrolle auf dem aktuellen Bildschirm nach oben.",
                 proposedAction = AssistantAction.Scroll(
                     forward = false,
                     steps = if (normalized.contains("durch")) 3 else 1
                 ),
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
 
             normalized.contains("scroll") -> AiInterpretationResult(
                 recognizedCommand = trimmed,
-                assistantReply = "[Vorschau-Antwort] Ich scrolle auf dem aktuellen Bildschirm nach unten.",
+                assistantReply = "Ich scrolle auf dem aktuellen Bildschirm nach unten.",
                 proposedAction = AssistantAction.Scroll(
                     forward = true,
                     steps = if (normalized.contains("durch")) 3 else 1
                 ),
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
 
             normalized.contains("wische") || normalized.contains("swipe") -> {
@@ -199,9 +461,10 @@ class PlaceholderAiRepository : AiRepository {
                 }
                 AiInterpretationResult(
                     recognizedCommand = trimmed,
-                    assistantReply = "[Vorschau-Antwort] Ich führe eine Wischgeste nach ${direction.germanLabel.lowercase(Locale.GERMAN)} aus.",
+                    assistantReply = "Ich führe eine Wischgeste nach ${direction.germanLabel.lowercase(Locale.GERMAN)} aus.",
                     proposedAction = AssistantAction.Swipe(direction),
-                    isSensitive = false
+                    isSensitive = false,
+                    isPlaceholder = true
                 )
             }
 
@@ -212,18 +475,20 @@ class PlaceholderAiRepository : AiRepository {
                     .ifBlank { "Einstellungen" }
                 AiInterpretationResult(
                     recognizedCommand = trimmed,
-                    assistantReply = "[Vorschau-Antwort] Ich versuche die unterstützte App „$appQuery“ zu öffnen.",
+                    assistantReply = "Ich öffne die App „$appQuery“.",
                     proposedAction = AssistantAction.OpenApp(appQuery),
-                    isSensitive = false
+                    isSensitive = false,
+                    isPlaceholder = true
                 )
             }
 
             normalized.contains("lies") || normalized.contains("text auslesen") || normalized.contains("bildschirm vorlesen") ||
                 (normalized.contains("was steht") && normalized.contains("bildschirm")) -> AiInterpretationResult(
                 recognizedCommand = trimmed,
-                assistantReply = "[Vorschau-Antwort] Ich lese den gesamten sichtbaren Text vom aktuellen Bildschirm aus.",
+                assistantReply = "Ich lese den gesamten sichtbaren Text vom aktuellen Bildschirm aus.",
                 proposedAction = AssistantAction.ReadScreenText(question = trimmed),
-                isSensitive = false
+                isSensitive = false,
+                isPlaceholder = true
             )
 
             normalized.startsWith("tippe auf ") || normalized.startsWith("klicke auf ") ||
@@ -233,9 +498,10 @@ class PlaceholderAiRepository : AiRepository {
                     .trim()
                 AiInterpretationResult(
                     recognizedCommand = trimmed,
-                    assistantReply = "[Vorschau-Antwort] Ich suche auf dem aktiven Bildschirm nach „$target“ und drücke darauf.",
+                    assistantReply = "Ich suche auf dem aktiven Bildschirm nach „$target“ und drücke darauf.",
                     proposedAction = AssistantAction.ClickNodeByText(target),
-                    isSensitive = false
+                    isSensitive = false,
+                    isPlaceholder = true
                 )
             }
 
@@ -248,9 +514,10 @@ class PlaceholderAiRepository : AiRepository {
                     assistantReply = "[Vorschau-Antwort] Befehl „$trimmed“ verstanden.$contextHint " +
                         "Für freie KI-Dialoge und komplexe Planung mit Gemini wird Firebase AI Logic benötigt.",
                     proposedAction = AssistantAction.AnswerOnly(
-                        "Vorschau-Modus aktiv – nutze Befehle wie „Geh nach oben rechts“, „Projiziere eine Katze“, „Füge Hallo in das Suchfeld ein“ oder aktiviere Firebase AI Logic."
+                        "Vorschau-Modus aktiv – nutze Befehle wie „Taschenlampe an“, „Timer 2 Minuten“, „Merk dir ...“ oder aktiviere Firebase AI Logic."
                     ),
-                    isSensitive = false
+                    isSensitive = false,
+                    isPlaceholder = true
                 )
             }
         }
@@ -290,9 +557,10 @@ class PlaceholderAiRepository : AiRepository {
     override suspend fun analyzeScreenContext(
         screenshotBitmap: Bitmap?,
         uiTreeSummary: String?,
-        userQuestion: String?
+        userQuestion: String?,
+        userContext: AiUserContext
     ): ScreenAnalysisResult {
-        delay(260)
+        delay(200)
         val hasBitmap = screenshotBitmap != null
         val dimensionsText = if (screenshotBitmap != null) {
             "${screenshotBitmap.width} × ${screenshotBitmap.height} px (nur im Arbeitsspeicher)"
@@ -399,7 +667,8 @@ class PlaceholderAiRepository : AiRepository {
                     summary = original
                 ),
                 isSensitive = true,
-                sensitivityReason = reason
+                sensitivityReason = reason,
+                isPlaceholder = true
             )
         }
     }

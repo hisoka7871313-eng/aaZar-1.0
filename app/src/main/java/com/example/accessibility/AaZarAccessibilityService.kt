@@ -284,6 +284,16 @@ class AaZarAccessibilityService : AccessibilityService() {
         return dispatchTapAtPoint(x, y, "Tippen ausgeführt")
     }
 
+    fun performLongPressRatio(xRatio: Float, yRatio: Float): Boolean {
+        isCancelled.set(false)
+        val (width, height) = screenDimensions()
+        val x = width * xRatio.coerceIn(0.02f, 0.98f)
+        val y = height * yRatio.coerceIn(0.02f, 0.98f)
+
+        OverlayStateBridge.emitVisualEffect(OverlayVisualEffect.MoveToPoint(x, y, "Lange drücken"))
+        return dispatchLongPressAtPoint(x, y, "Langes Drücken ausgeführt")
+    }
+
     fun moveDotDirectlyToTarget(target: String): Boolean {
         isCancelled.set(false)
         val cleaned = target.trim()
@@ -588,6 +598,74 @@ class AaZarAccessibilityService : AccessibilityService() {
         return false
     }
 
+    fun longPressNodeMatchingText(query: String): Boolean {
+        isCancelled.set(false)
+        val cleaned = query.trim()
+        if (cleaned.isBlank()) return false
+
+        if (cleaned.startsWith("#")) {
+            val id = cleaned.removePrefix("#").toIntOrNull()
+            val el = AccessibilityBridge.liveScreenSnapshot.value?.clickableElements?.firstOrNull { it.id == id }
+            if (el != null) {
+                OverlayStateBridge.emitVisualEffect(
+                    OverlayVisualEffect.HighlightRect(el.left, el.top, el.right, el.bottom, el.label)
+                )
+                return performLongPressRatio(el.centerXRatio, el.centerYRatio)
+            }
+        }
+
+        val targetLower = cleaned.lowercase(Locale.GERMAN)
+        val node = findBestMatchingNode(targetLower) ?: run {
+            val cached = AccessibilityBridge.liveScreenSnapshot.value?.clickableElements
+                ?.firstOrNull { it.label.lowercase(Locale.GERMAN).contains(targetLower) }
+            if (cached != null) {
+                OverlayStateBridge.emitVisualEffect(
+                    OverlayVisualEffect.HighlightRect(cached.left, cached.top, cached.right, cached.bottom, cached.label)
+                )
+                return performLongPressRatio(cached.centerXRatio, cached.centerYRatio)
+            }
+            return false
+        }
+
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val matchedLabel = nodeLabel(node) ?: query
+        if (!rect.isEmpty) {
+            OverlayStateBridge.emitVisualEffect(
+                OverlayVisualEffect.HighlightRect(rect.left, rect.top, rect.right, rect.bottom, matchedLabel)
+            )
+            OverlayStateBridge.emitVisualEffect(
+                OverlayVisualEffect.MoveToPoint(rect.centerX().toFloat(), rect.centerY().toFloat(), "Lange drücken")
+            )
+        }
+
+        var longClickable: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (longClickable != null && depth < 6) {
+            if (longClickable.isLongClickable && longClickable.isEnabled) break
+            longClickable = longClickable.parent
+            depth++
+        }
+        val longClickedByAction = longClickable?.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) ?: false
+        if (longClickedByAction) {
+            AccessibilityBridge.setExecuting(false, "„$matchedLabel“ lange gedrückt")
+            mainHandler.postDelayed({ refreshAndPublishLiveSnapshot() }, 300L)
+            return true
+        }
+
+        if (!rect.isEmpty) {
+            val tapped = dispatchLongPressAtPoint(
+                rect.centerX().toFloat(),
+                rect.centerY().toFloat(),
+                "„$matchedLabel“ per Geste lange gedrückt"
+            )
+            if (tapped) return true
+        }
+
+        AccessibilityBridge.setExecuting(false, "Element „$query“ nicht lange drückbar")
+        return false
+    }
+
     fun highlightNodeMatchingText(query: String): HighlightedScreenMatch? {
         isCancelled.set(false)
         val cleaned = query.trim()
@@ -674,6 +752,14 @@ class AaZarAccessibilityService : AccessibilityService() {
         val stroke = GestureDescription.StrokeDescription(path, 0L, 65L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         AccessibilityBridge.setExecuting(true, "Drücke auf (${x.toInt()}, ${y.toInt()})")
+        return dispatchSafeGesture(gesture, doneLabel)
+    }
+
+    private fun dispatchLongPressAtPoint(x: Float, y: Float, doneLabel: String): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 650L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        AccessibilityBridge.setExecuting(true, "Drücke lange auf (${x.toInt()}, ${y.toInt()})")
         return dispatchSafeGesture(gesture, doneLabel)
     }
 

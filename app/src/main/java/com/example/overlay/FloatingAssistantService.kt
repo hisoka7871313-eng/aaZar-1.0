@@ -48,12 +48,19 @@ import com.example.MainActivity
 import com.example.R
 import com.example.accessibility.AccessibilityBridge
 import com.example.data.ai.AiInterpretationResult
+import com.example.data.ai.AiUserContext
 import com.example.data.ai.AssistantAction
 import com.example.data.ai.ChatTurn
 import com.example.data.ai.GeminiChatService
 import com.example.data.local.PrivacyPreferencesRepository
+import com.example.notifications.NotificationBridge
+import com.example.screencapture.ScreenCaptureBridge
 import com.example.screencapture.ScreenCaptureService
+import com.example.system.AppUsageStatsProvider
+import com.example.system.DeviceActionExecutor
 import com.example.system.PermissionChecker
+import com.example.voice.AudioNoiseSpeechFilter
+import com.example.voice.WakeWordBridge
 import com.example.voice.WakeWordForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -61,18 +68,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
-import android.view.animation.AccelerateDecelerateInterpolator
-import com.example.notifications.NotificationBridge
-import com.example.system.AppUsageStatsProvider
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import android.view.animation.AccelerateDecelerateInterpolator
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
@@ -122,6 +123,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
     private var projectionOverlayView: LinearLayout? = null
     private var projectionParams: WindowManager.LayoutParams? = null
     private var pendingSensitiveAction: AiInterpretationResult? = null
+    private val noiseFilter = AudioNoiseSpeechFilter(initialLevel = WakeWordBridge.noiseFilterLevel.value)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -719,17 +721,38 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         activeAiJob?.cancel()
         pendingSensitiveAction = null
         confirmContainer?.visibility = View.GONE
-        OverlayStateBridge.updateStatus("Gemini denkt…")
-        showResponseText("Du: $prompt\n\nGemini prüft…")
+        OverlayStateBridge.updateStatus("aaZar denkt…")
+        showResponseText("Du: $prompt\n\naaZar denkt nach…")
 
         activeAiJob = serviceScope.launch {
             try {
-                val screenSummary = AccessibilityBridge.captureVisibleUiSummaryOnRequest()
-                val interpretation = geminiChatService.interpretCommand(
-                    commandText = prompt,
-                    activeScreenSummary = screenSummary
+                val settings = runCatching {
+                    PrivacyPreferencesRepository(applicationContext).settings.first()
+                }.getOrNull()
+                val screenSummary = if (AccessibilityBridge.isConnected.value && settings?.allowScreenContextAnalysis != false) {
+                    AccessibilityBridge.captureVisibleUiSummaryOnRequest()
+                } else null
+                val liveBitmap = if (settings?.allowScreenContextAnalysis != false) {
+                    ScreenCaptureBridge.capturedBitmap.value
+                } else null
+                NotificationBridge.refreshNow()
+                val userContext = AiUserContext(
+                    recentChatHistory = chatHistory.takeLast(8),
+                    activeScreenSummary = screenSummary,
+                    liveScreenBitmap = liveBitmap,
+                    deviceHealthSummary = DeviceActionExecutor.getDeviceHealthSummary(this@FloatingAssistantService),
+                    installedAppsHint = PermissionChecker.queryLaunchableApps(this@FloatingAssistantService)
+                        .take(16).joinToString(", ") { it.label },
+                    activeNotificationsHint = NotificationBridge.summarizeNotifications()
                 )
 
+                val interpretation = geminiChatService.interpretCommand(
+                    commandText = prompt,
+                    activeScreenSummary = screenSummary,
+                    userContext = userContext
+                )
+
+                val thoughtLine = interpretation.thoughtSummary?.let { "Gedankengang: $it\n" }.orEmpty()
                 val proposed = interpretation.proposedAction
                 if (interpretation.isSensitive || proposed is AssistantAction.SensitiveActionDraft) {
                     pendingSensitiveAction = interpretation
@@ -740,7 +763,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
                     chatHistory.add(ChatTurn(isUser = true, text = prompt))
                     chatHistory.add(ChatTurn(isUser = false, text = interpretation.assistantReply))
-                    showResponseText("aaZar: ${interpretation.assistantReply}")
+                    showResponseText("${thoughtLine}aaZar: ${interpretation.assistantReply}")
                     speakIfReady(interpretation.assistantReply)
                     OverlayStateBridge.updateStatus("Bestätigung nötig")
                     return@launch
@@ -750,21 +773,17 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                     val outcome = executeSafeOverlayAction(proposed)
                     chatHistory.add(ChatTurn(isUser = true, text = prompt))
                     chatHistory.add(ChatTurn(isUser = false, text = interpretation.assistantReply))
-                    showResponseText("aaZar: ${interpretation.assistantReply}\nStatus: $outcome")
+                    showResponseText("${thoughtLine}aaZar: ${interpretation.assistantReply}\nStatus: $outcome")
                     speakIfReady(interpretation.assistantReply)
                     OverlayStateBridge.updateStatus("Bereit")
                     return@launch
                 }
 
                 var latestReply = ""
-                val enrichedPrompt = if (!screenSummary.isNullOrBlank()) {
-                    "[Live-Bildschirmkontext:\n$screenSummary]\n\nNutzer: $prompt"
-                } else {
-                    prompt
-                }
-                geminiChatService.streamChat(chatHistory, enrichedPrompt).collect { partial ->
-                    latestReply = partial
-                    showResponseText("aaZar: $partial")
+                geminiChatService.streamChat(chatHistory, prompt, userContext).collect { partial ->
+                    val (cleaned, _) = GeminiChatService.extractMemoryTag(partial)
+                    latestReply = cleaned
+                    showResponseText("${thoughtLine}aaZar: $cleaned")
                 }
                 if (latestReply.isNotBlank()) {
                     chatHistory.add(ChatTurn(isUser = true, text = prompt))
@@ -866,6 +885,12 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                     "Element „${action.targetText}“ angetippt."
                 } else "Element „${action.targetText}“ nicht gefunden."
             }
+            is AssistantAction.LongPressTarget -> {
+                if (!AccessibilityBridge.isConnected.value) "Bedienungshilfe ist nicht aktiviert."
+                else if (AccessibilityBridge.longPressNodeByText(action.targetText)) {
+                    "Element „${action.targetText}“ lange gedrückt."
+                } else "Element „${action.targetText}“ nicht lange drückbar."
+            }
             is AssistantAction.HighlightText -> {
                 if (!AccessibilityBridge.isConnected.value) {
                     "Bedienungshilfe ist nicht aktiviert."
@@ -925,6 +950,35 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                 )
                 stats.toGermanSummary()
             }
+            is AssistantAction.ShowDeviceHealth -> DeviceActionExecutor.getDeviceHealthSummary(this)
+            is AssistantAction.ToggleFlashlight -> DeviceActionExecutor.toggleFlashlight(this, action.enable)
+            is AssistantAction.AdjustVolume -> DeviceActionExecutor.adjustVolume(this, action.mode)
+            is AssistantAction.MediaControl -> DeviceActionExecutor.mediaControl(this, action.command)
+            is AssistantAction.SetTimer -> DeviceActionExecutor.setTimer(this, action.durationSeconds, action.timerLabel)
+            is AssistantAction.SetAlarm -> DeviceActionExecutor.setAlarm(this, action.hour, action.minute, action.alarmLabel)
+            is AssistantAction.CreateCalendarEvent -> DeviceActionExecutor.createCalendarEvent(this, action.title, action.minutesFromNow)
+            is AssistantAction.OpenWebSearch -> DeviceActionExecutor.openWebSearch(this, action.queryOrUrl, action.platform)
+            is AssistantAction.CopyToClipboard -> DeviceActionExecutor.copyToClipboard(this, action.text)
+            is AssistantAction.PrepareDial -> DeviceActionExecutor.prepareDial(this, action.phoneNumber)
+            is AssistantAction.SaveMemory -> "Merker: „${action.content}“ (im Vollbild-Chat dauerhaft in Cloud gesichert)"
+            is AssistantAction.WaitMillis -> {
+                delay(action.durationMs)
+                "Kurz gewartet (${action.durationMs}ms)."
+            }
+            is AssistantAction.MultiStepPlan -> {
+                val results = mutableListOf<String>()
+                for ((idx, step) in action.steps.withIndex()) {
+                    if (step is AssistantAction.SensitiveActionDraft) {
+                        results.add("Schritt ${idx + 1}: Bestätigung erforderlich")
+                        break
+                    }
+                    results.add("${idx + 1}. ${executeSafeOverlayAction(step)}")
+                    if (step !is AssistantAction.WaitMillis) {
+                        delay(260L)
+                    }
+                }
+                results.joinToString("\n")
+            }
             is AssistantAction.SensitiveActionDraft -> "Wartet auf Bestätigung."
         }
     }
@@ -955,6 +1009,8 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
         stopInlineMic()
         runCatching { textToSpeech?.stop() }
+        noiseFilter.setFilterLevel(WakeWordBridge.noiseFilterLevel.value)
+        noiseFilter.resetSession()
 
         val sr = SpeechRecognizer.createSpeechRecognizer(applicationContext)
         speechRecognizer = sr
@@ -966,7 +1022,12 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onRmsChanged(rmsdB: Float) {
+                val telemetry = noiseFilter.onRmsSample(rmsdB)
+                if (telemetry.isSpeechDetected) {
+                    OverlayStateBridge.updateStatus("Sprache erkannt")
+                }
+            }
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {}
 
@@ -982,8 +1043,12 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                 micButtonView?.text = "Mikrofon"
                 val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()?.trim().orEmpty()
-                if (spoken.isNotBlank()) {
+                val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+                if (spoken.isNotBlank() && noiseFilter.acceptFinalUtterance(spoken, confidences)) {
                     sendInlineGeminiMessage(spoken)
+                } else if (spoken.isNotBlank()) {
+                    OverlayStateBridge.updateStatus("Geräusch gefiltert")
+                    showResponseText("Nur Hintergrundgeräusch erkannt und gefiltert.")
                 } else {
                     OverlayStateBridge.updateStatus("Bereit")
                 }
@@ -992,7 +1057,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             override fun onPartialResults(partialResults: Bundle?) {
                 val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull().orEmpty()
-                if (partial.isNotBlank()) {
+                if (partial.isNotBlank() && noiseFilter.currentTelemetry().isSpeechDetected) {
                     showResponseText("Erkannt: $partial")
                 }
             }
@@ -1004,6 +1069,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "de-DE")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1400L)
         }
         runCatching { sr.startListening(intent) }.onFailure { err ->
             isListening = false

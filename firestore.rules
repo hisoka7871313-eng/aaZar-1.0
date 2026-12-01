@@ -1,0 +1,143 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidProfile(data) {
+      return data.userId is string &&
+             data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.displayName is string && data.displayName.size() <= 60 &&
+             data.assistantTone in ['FREUNDLICH_SCHLAU', 'DIREKT_EFFIZIENT', 'HUMORVOLL', 'AUSFUEHRLICH'] &&
+             data.customInstructions is string && data.customInstructions.size() <= 1000 &&
+             data.noiseFilterLevel is int && data.noiseFilterLevel >= 1 && data.noiseFilterLevel <= 3 &&
+             data.preferredModel is string && data.preferredModel.size() >= 3 && data.preferredModel.size() <= 80 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMemoryFact(data) {
+      return data.userId is string &&
+             data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 500 &&
+             data.category in ['FAKT', 'VORLIEBE', 'AUFGABE', 'KONTEXT'] &&
+             data.importance is int && data.importance >= 1 && data.importance <= 5 &&
+             data.pinned is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidChatMessage(data) {
+      return data.userId is string &&
+             data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.role in ['user', 'model'] &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 12000 &&
+             (!('thoughtSummary' in data) || (data.thoughtSummary is string && data.thoughtSummary.size() <= 1500)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /users/{userId}/profile/{profileId} {
+      allow get: if isOwner(userId) && isValidId(profileId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(profileId) &&
+                       profileId == 'preferences' &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'assistantTone',
+                         'customInstructions', 'noiseFilterLevel',
+                         'preferredModel', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'assistantTone',
+                         'customInstructions', 'noiseFilterLevel',
+                         'preferredModel', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidProfile(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(profileId) &&
+                       profileId == 'preferences' &&
+                       isValidProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'assistantTone', 'customInstructions',
+                         'noiseFilterLevel', 'preferredModel', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(profileId);
+    }
+
+    match /users/{userId}/memories/{memoryId} {
+      allow get: if isOwner(userId) && isValidId(memoryId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(memoryId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'userId', 'content', 'category',
+                         'importance', 'pinned', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'content', 'category',
+                         'importance', 'pinned', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidMemoryFact(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(memoryId) &&
+                       isValidMemoryFact(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'content', 'category', 'importance', 'pinned', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(memoryId);
+    }
+
+    match /users/{userId}/chatMessages/{messageId} {
+      allow get: if isOwner(userId) && isValidId(messageId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(messageId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'role', 'text', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'role', 'text', 'thoughtSummary', 'createdAt']) &&
+                       isValidChatMessage(incoming());
+
+      // Chat messages are append-only/deletable; updates disabled to prevent history tampering
+      allow update: if false;
+
+      allow delete: if isOwner(userId) && isValidId(messageId);
+    }
+  }
+}

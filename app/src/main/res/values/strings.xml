@@ -18,6 +18,6 @@
     <string name="overlay_notification_text">Tippe auf den blauen Punkt für Mikrofon, Chat oder Stopp.</string>
     <string name="wakeword_notification_title">aaZar Mikrofon aktiv</string>
     <string name="wakeword_notification_text">Hört sichtbar auf das Aktivierungswort „aaZar“. Jederzeit stoppbar.</string>
-    <string name="screen_notification_title">aaZar Bildschirmfreigabe</string>
-    <string name="screen_notification_text">Erfasst einmalig den freigegebenen Bildschirmkontext.</string>
+    <string name="screen_notification_title">aaZar Bildschirmfreigabe aktiv</string>
+    <string name="screen_notification_text">Sieht live über Drittanbieter-Apps hinweg mit. Jederzeit stoppbar.</string>
 </resources>

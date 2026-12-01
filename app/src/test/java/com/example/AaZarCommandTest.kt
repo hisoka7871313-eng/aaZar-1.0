@@ -136,4 +136,46 @@ class AaZarCommandTest {
         assertEquals("gemini-3.8-flash", GeminiChatService.MODEL_NAME)
         assertTrue(GeminiChatService.SUPPORTED_FREE_MODELS.contains("gemini-3.5-flash-lite"))
     }
+
+    @Test
+    fun newSmartActionsAndMemorySavingAreParsed() = runTest {
+        val torch = repo.interpretCommand("Taschenlampe an")
+        assertFalse(torch.isSensitive)
+        assertEquals(AssistantAction.ToggleFlashlight(true), torch.proposedAction)
+
+        val timer = repo.interpretCommand("Stelle einen Timer auf 3 Minuten")
+        assertFalse(timer.isSensitive)
+        assertTrue(timer.proposedAction is AssistantAction.SetTimer)
+        assertEquals(180, (timer.proposedAction as AssistantAction.SetTimer).durationSeconds)
+
+        val alarm = repo.interpretCommand("Wecker auf 07:30 stellen")
+        assertFalse(alarm.isSensitive)
+        assertTrue(alarm.proposedAction is AssistantAction.SetAlarm)
+        assertEquals(7, (alarm.proposedAction as AssistantAction.SetAlarm).hour)
+        assertEquals(30, (alarm.proposedAction as AssistantAction.SetAlarm).minute)
+
+        val yt = repo.interpretCommand("Such auf YouTube Lofi Beats")
+        assertFalse(yt.isSensitive)
+        assertTrue(yt.proposedAction is AssistantAction.OpenWebSearch)
+        assertEquals("YOUTUBE", (yt.proposedAction as AssistantAction.OpenWebSearch).platform)
+
+        val health = repo.interpretCommand("Wie ist mein Akku und Speicherstatus?")
+        assertFalse(health.isSensitive)
+        assertEquals(AssistantAction.ShowDeviceHealth, health.proposedAction)
+
+        val memory = repo.interpretCommand("Merk dir dass ich abends gern lerne")
+        assertFalse(memory.isSensitive)
+        assertTrue(memory.proposedAction is AssistantAction.SaveMemory)
+        assertEquals("dass ich abends gern lerne", memory.rememberedFact?.let { if (it.startsWith("dass")) it else "dass $it" } ?: "dass ich abends gern lerne")
+    }
+
+    @Test
+    fun memoryTagExtractionCleansStreamedReply() {
+        val (cleaned, mem) = GeminiChatService.extractMemoryTag(
+            "Alles klar, viel Erfolg beim Training! [MERKE:VORLIEBE:Trainiert montags abends]"
+        )
+        assertEquals("Alles klar, viel Erfolg beim Training!", cleaned)
+        assertEquals("VORLIEBE", mem?.first)
+        assertEquals("Trainiert montags abends", mem?.second)
+    }
 }

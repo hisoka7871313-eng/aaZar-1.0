@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.app.Application
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -59,8 +60,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -68,6 +71,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -81,7 +85,11 @@ import androidx.navigation.compose.rememberNavController
 import com.example.data.ai.configureAppCheck
 import com.example.system.PermissionChecker
 import com.example.ui.AaZarViewModel
+import com.example.ui.auth.attemptAutoSignIn
+import com.example.ui.auth.authStateFlow
+import com.example.ui.auth.signOutUser
 import com.example.ui.components.SensitiveActionConfirmationDialog
+import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeScreen
@@ -101,6 +109,8 @@ import com.example.ui.theme.AaZarTheme
 import com.example.voice.VoiceUiState
 import com.example.voice.WakeWordBridge
 import com.example.voice.WakeWordForegroundService
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 
 class MainActivity : ComponentActivity() {
 
@@ -119,13 +129,57 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             AaZarTheme {
-                AaZarApp(
-                    appCheckReady = appCheckReady,
-                    initialDestination = pendingDestination,
-                    startMicFromWake = pendingStartMicFromWake,
-                    onDestinationConsumed = { pendingDestination = null },
-                    onWakeMicConsumed = { pendingStartMicFromWake = false }
+                val context = LocalContext.current
+                val scope = rememberCoroutineScope()
+                val credentialManager = remember(context) { CredentialManager.create(context) }
+                val currentUser by Firebase.auth.authStateFlow().collectAsStateWithLifecycle(
+                    initialValue = Firebase.auth.currentUser
                 )
+
+                LaunchedEffect(Unit) {
+                    if (Firebase.auth.currentUser == null) {
+                        attemptAutoSignIn(
+                            context = context,
+                            credentialManager = credentialManager,
+                            onAuthSuccess = {},
+                            onUnauthenticated = {},
+                            scope = scope
+                        )
+                    }
+                }
+
+                val signedInUser = currentUser
+                if (signedInUser == null) {
+                    AuthScreen(onAuthSuccess = {})
+                } else {
+                    key(signedInUser.uid) {
+                        val application = context.applicationContext as Application
+                        val userViewModel: AaZarViewModel = viewModel(
+                            key = signedInUser.uid,
+                            factory = AaZarViewModel.factory(
+                                application = application,
+                                userId = signedInUser.uid,
+                                userEmail = signedInUser.email,
+                                userName = signedInUser.displayName
+                            )
+                        )
+                        AaZarApp(
+                            appCheckReady = appCheckReady,
+                            initialDestination = pendingDestination,
+                            startMicFromWake = pendingStartMicFromWake,
+                            onDestinationConsumed = { pendingDestination = null },
+                            onWakeMicConsumed = { pendingStartMicFromWake = false },
+                            onSignOut = {
+                                signOutUser(
+                                    credentialManager = credentialManager,
+                                    scope = scope,
+                                    onBeforeAuthSignOut = { userViewModel.prepareForSignOut() }
+                                )
+                            },
+                            viewModel = userViewModel
+                        )
+                    }
+                }
             }
         }
     }
@@ -209,7 +263,8 @@ fun AaZarApp(
     startMicFromWake: Boolean = false,
     onDestinationConsumed: () -> Unit = {},
     onWakeMicConsumed: () -> Unit = {},
-    viewModel: AaZarViewModel = viewModel()
+    onSignOut: () -> Unit = {},
+    viewModel: AaZarViewModel
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -259,6 +314,15 @@ fun AaZarApp(
         }
     }
 
+    // Show any Firestore error feedback clearly
+    LaunchedEffect(state.cloudErrorMessage) {
+        val err = state.cloudErrorMessage
+        if (!err.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(err)
+            viewModel.dismissCloudError()
+        }
+    }
+
     // Runtime Microphone Permission Launcher (Command vs Chat target)
     var pendingMicForChat by remember { mutableStateOf(false) }
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -278,11 +342,16 @@ fun AaZarApp(
         viewModel.refreshSystemStatus()
     }
 
-    // Voluntary MediaProjection Launcher
+    // Voluntary MediaProjection Launcher (defaults to continuous 3rd-party screen capture)
+    var pendingContinuousCapture by remember { mutableStateOf(true) }
     val mediaProjectionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        viewModel.handleMediaProjectionResult(result.resultCode, result.data)
+        viewModel.handleMediaProjectionResult(
+            resultCode = result.resultCode,
+            data = result.data,
+            continuous = pendingContinuousCapture
+        )
     }
 
     // Zero-permission Photo Picker for screenshot analysis
@@ -489,7 +558,8 @@ fun AaZarApp(
                                 onStartVoiceForChat = { startVoiceWithPermission(true) },
                                 onCancelVoice = { viewModel.cancelVoiceOrCommand() },
                                 onToggleTts = { viewModel.setTtsEnabled(it) },
-                                onClearChat = { viewModel.clearChat() }
+                                onClearChat = { viewModel.clearChat() },
+                                onOpenMemorySettings = { navigateToTab(MainActivity.DESTINATION_SETTINGS) }
                             )
                         }
                         composable(MainActivity.DESTINATION_VOICE) {
@@ -513,10 +583,12 @@ fun AaZarApp(
                         composable(MainActivity.DESTINATION_SCREEN) {
                             ScreenUnderstandScreen(
                                 state = state,
-                                onRequestScreenCapture = {
+                                onRequestContinuousScreenCapture = {
+                                    pendingContinuousCapture = true
                                     val mpm = context.getSystemService(MediaProjectionManager::class.java)
                                     mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
                                 },
+                                onStopContinuousScreenCapture = { viewModel.stopContinuousScreenCapture() },
                                 onPickScreenshotFromGallery = {
                                     photoPickerLauncher.launch(
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -526,7 +598,6 @@ fun AaZarApp(
                                 onAnalyzeScreen = { viewModel.analyzeScreenContext(it) },
                                 onClearCapturedScreen = { viewModel.clearCapturedScreen() },
                                 onExecuteSuggestion = { action, isSensitive ->
-                                    // Execute safe button/scroll actions directly; confirm only sensitive ones
                                     viewModel.executeActionDirectly(action, requireConfirmation = isSensitive)
                                 }
                             )
@@ -549,6 +620,17 @@ fun AaZarApp(
                             SettingsPrivacyScreen(
                                 state = state,
                                 onSelectGeminiModel = { viewModel.setPreferredGeminiModel(it) },
+                                onSavePersonalization = { name, tone, instr, noiseLevel ->
+                                    viewModel.savePersonalizationProfile(name, tone, instr, noiseLevel)
+                                },
+                                onAddMemory = { text, cat, pinned ->
+                                    viewModel.addMemory(text, cat, pinned = pinned)
+                                },
+                                onToggleMemoryPinned = { id, pinned ->
+                                    viewModel.toggleMemoryPinned(id, pinned)
+                                },
+                                onDeleteMemory = { viewModel.deleteMemory(it) },
+                                onSignOut = onSignOut,
                                 onRequestMicPermission = {
                                     pendingMicForChat = false
                                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)

@@ -32,15 +32,24 @@ class VoiceController(
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
     private var ttsReady = false
+    private val noiseFilter = AudioNoiseSpeechFilter(initialLevel = 2)
 
     private val _voiceState = MutableStateFlow<VoiceUiState>(VoiceUiState.Idle)
     val voiceState: StateFlow<VoiceUiState> = _voiceState.asStateFlow()
+
+    private val _noiseTelemetry = MutableStateFlow(noiseFilter.currentTelemetry())
+    val noiseTelemetry: StateFlow<VoiceNoiseTelemetry> = _noiseTelemetry.asStateFlow()
 
     val isSpeechRecognitionAvailable: Boolean
         get() = SpeechRecognizer.isRecognitionAvailable(context)
 
     init {
         textToSpeech = TextToSpeech(context.applicationContext, this)
+    }
+
+    fun setNoiseFilterLevel(level: Int) {
+        noiseFilter.setFilterLevel(level)
+        _noiseTelemetry.value = noiseFilter.currentTelemetry("Filterstufe ${level.coerceIn(1, 3)} aktiv")
     }
 
     override fun onInit(status: Int) {
@@ -83,20 +92,24 @@ class VoiceController(
 
             stopSpeakingInternal()
             destroyRecognizerInternal()
+            noiseFilter.resetSession()
 
             val recognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
             speechRecognizer = recognizer
             recognizer.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     _voiceState.value = VoiceUiState.Listening()
+                    _noiseTelemetry.value = noiseFilter.currentTelemetry("Hört zu…")
                 }
 
                 override fun onBeginningOfSpeech() {}
 
                 override fun onRmsChanged(rmsdB: Float) {
+                    val telemetry = noiseFilter.onRmsSample(rmsdB)
+                    _noiseTelemetry.value = telemetry
                     val current = _voiceState.value
                     if (current is VoiceUiState.Listening) {
-                        _voiceState.value = current.copy(rmsDb = rmsdB.coerceIn(0f, 12f))
+                        _voiceState.value = current.copy(rmsDb = telemetry.currentRmsDb)
                     }
                 }
 
@@ -110,23 +123,36 @@ class VoiceController(
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mikrofon-Berechtigung fehlt."
                         SpeechRecognizer.ERROR_NETWORK,
                         SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Netzwerkfehler bei der Spracherkennung."
-                        SpeechRecognizer.ERROR_NO_MATCH -> "Kein Sprachbefehl erkannt. Bitte erneut versuchen."
+                        SpeechRecognizer.ERROR_NO_MATCH -> "Kein Sprachbefehl erkannt (Hintergrundgeräusche ausgeblendet)."
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Spracherkennung ist momentan belegt."
                         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Keine Spracheingabe empfangen."
                         else -> "Spracherkennung unterbrochen (Code $error)."
                     }
+                    _noiseTelemetry.value = noiseFilter.currentTelemetry("Bereit")
                     _voiceState.value = VoiceUiState.Error(msg)
                 }
 
                 override fun onResults(results: Bundle?) {
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                     val recognized = matches?.firstOrNull()?.trim().orEmpty()
                     _voiceState.value = VoiceUiState.Idle
-                    if (recognized.isNotBlank()) {
-                        onFinalSpeechResult(recognized)
-                    } else {
+
+                    if (recognized.isBlank()) {
                         _voiceState.value = VoiceUiState.Error("Keine verständliche Sprache erkannt.")
+                        return
                     }
+
+                    if (!noiseFilter.acceptFinalUtterance(recognized, confidences)) {
+                        _noiseTelemetry.value = noiseFilter.currentTelemetry("Störgeräusch herausgefiltert")
+                        _voiceState.value = VoiceUiState.Error(
+                            "Nur Hintergrundgeräusch oder undeutliches Signal erkannt – ignoriert."
+                        )
+                        return
+                    }
+
+                    _noiseTelemetry.value = noiseFilter.currentTelemetry("Sprachbefehl klar verstanden")
+                    onFinalSpeechResult(recognized)
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
@@ -135,7 +161,7 @@ class VoiceController(
                         ?.firstOrNull()
                         .orEmpty()
                     val current = _voiceState.value
-                    if (current is VoiceUiState.Listening) {
+                    if (current is VoiceUiState.Listening && noiseFilter.currentTelemetry().isSpeechDetected) {
                         _voiceState.value = current.copy(partialText = partial)
                     }
                 }
@@ -148,6 +174,7 @@ class VoiceController(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "de-DE")
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1400L)
             }
             _voiceState.value = VoiceUiState.Listening()
             recognizer.startListening(intent)
@@ -159,6 +186,7 @@ class VoiceController(
             destroyRecognizerInternal()
             stopSpeakingInternal()
             _voiceState.value = VoiceUiState.Idle
+            _noiseTelemetry.value = noiseFilter.currentTelemetry("Gestoppt")
         }
     }
 

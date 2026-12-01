@@ -28,6 +28,9 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -74,6 +77,7 @@ fun ChatScreen(
     onCancelVoice: () -> Unit,
     onToggleTts: (Boolean) -> Unit,
     onClearChat: () -> Unit,
+    onOpenMemorySettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var inputText by rememberSaveable { mutableStateOf("") }
@@ -104,15 +108,32 @@ fun ChatScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                StatusPill(
-                    label = if (state.aiStatus.isAppCheckActive) {
-                        "Gemini ${state.aiStatus.modelName}"
-                    } else {
-                        "Gemini (App Check prüfen)"
-                    },
-                    active = state.aiStatus.isAppCheckActive,
-                    accentColor = AaZarSuccess
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StatusPill(
+                        label = if (state.aiStatus.isAppCheckActive) {
+                            "Gemini ${state.aiStatus.modelName}"
+                        } else {
+                            "Gemini (App Check prüfen)"
+                        },
+                        active = state.aiStatus.isAppCheckActive,
+                        accentColor = AaZarSuccess
+                    )
+                    AssistChip(
+                        onClick = onOpenMemorySettings,
+                        label = { Text("${state.memories.size} Merker") },
+                        leadingIcon = {
+                            Icon(Icons.Filled.Psychology, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = AaZarSurfaceElevated,
+                            labelColor = AaZarCyanAccent
+                        ),
+                        modifier = Modifier.testTag("chat_memories_chip")
+                    )
+                }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
@@ -212,10 +233,23 @@ fun ChatScreen(
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    text = if (msg.isUser) "Du" else "aaZar • Gemini",
+                                    text = if (msg.isUser) "Du" else "aaZar • ${state.userProfile.resolvedTone.germanTitle}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (msg.isUser) AaZarBlueBright else AaZarCyanAccent
                                 )
+                                msg.thoughtSummary?.takeIf { it.isNotBlank() }?.let { thought ->
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = AaZarCharcoal
+                                    ) {
+                                        Text(
+                                            text = "Gedankengang: $thought",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = AaZarTextSecondary,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                        )
+                                    }
+                                }
                                 Text(
                                     text = msg.text,
                                     style = MaterialTheme.typography.bodyLarge,

@@ -28,9 +28,11 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BubbleChart
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.FlashlightOn
 import androidx.compose.material.icons.filled.FormatColorText
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -355,6 +357,13 @@ fun HomeScreen(
                                             style = MaterialTheme.typography.labelSmall,
                                             color = AaZarCyanAccent
                                         )
+                                        interp.thoughtSummary?.takeIf { it.isNotBlank() }?.let { thought ->
+                                            Text(
+                                                text = "Gedankengang: $thought",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = AaZarTextSecondary
+                                            )
+                                        }
                                         Text(
                                             text = interp.assistantReply,
                                             style = MaterialTheme.typography.bodyMedium,
@@ -750,6 +759,30 @@ fun HomeScreen(
                                     labelColor = AaZarCyanAccent
                                 ),
                                 modifier = Modifier.testTag("quick_action_highlight")
+                            )
+                            AssistChip(
+                                onClick = { onExecuteAction(AssistantAction.ToggleFlashlight(null)) },
+                                label = { Text("Taschenlampe") },
+                                leadingIcon = {
+                                    Icon(Icons.Filled.FlashlightOn, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = AaZarSurfaceElevated,
+                                    labelColor = AaZarBlueBright
+                                ),
+                                modifier = Modifier.testTag("quick_action_flashlight")
+                            )
+                            AssistChip(
+                                onClick = { onExecuteAction(AssistantAction.ShowDeviceHealth) },
+                                label = { Text("Gerätestatus") },
+                                leadingIcon = {
+                                    Icon(Icons.Filled.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = AaZarSurfaceElevated,
+                                    labelColor = AaZarCyanAccent
+                                ),
+                                modifier = Modifier.testTag("quick_action_device_health")
                             )
                         }
 

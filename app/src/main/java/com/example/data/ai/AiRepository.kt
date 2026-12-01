@@ -1,6 +1,8 @@
 package com.example.data.ai
 
 import android.graphics.Bitmap
+import com.example.data.cloud.AssistantTone
+import com.example.data.cloud.MemoryFact
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -12,12 +14,30 @@ data class AiConnectionStatus(
     val statusDetail: String = "Verbunden mit Gemini über Firebase AI Logic & App Check (ohne fest eingebetteten API-Schlüssel)."
 )
 
+/**
+ * Rich personalization + memory + live-screen + device context fed into Gemini so aaZar
+ * understands colloquial intent, thinks proactively, and remembers everything across chats.
+ */
+data class AiUserContext(
+    val userDisplayName: String = "",
+    val assistantTone: AssistantTone = AssistantTone.FREUNDLICH_SCHLAU,
+    val customInstructions: String = "",
+    val memories: List<MemoryFact> = emptyList(),
+    val recentChatHistory: List<ChatTurn> = emptyList(),
+    val activeScreenSummary: String? = null,
+    val liveScreenBitmap: Bitmap? = null,
+    val deviceHealthSummary: String? = null,
+    val installedAppsHint: String? = null,
+    val activeNotificationsHint: String? = null
+)
+
 sealed interface AssistantAction {
     val label: String
 
     data class AnswerOnly(override val label: String = "Antwort anzeigen") : AssistantAction
     data class OpenApp(val appQuery: String, override val label: String = "App öffnen: $appQuery") : AssistantAction
     data class ClickNodeByText(val targetText: String, override val label: String = "Element antippen: $targetText") : AssistantAction
+    data class LongPressTarget(val targetText: String, override val label: String = "Lange drücken: $targetText") : AssistantAction
     data class HighlightText(val targetText: String, override val label: String = "Text markieren: $targetText") : AssistantAction
     data class InsertTextIntoBox(
         val textToInsert: String,
@@ -46,6 +66,68 @@ sealed interface AssistantAction {
     data object ShowStatistics : AssistantAction {
         override val label: String = "Statistiken anzeigen"
     }
+    data object ShowDeviceHealth : AssistantAction {
+        override val label: String = "Gerätestatus prüfen"
+    }
+    data class ToggleFlashlight(
+        val enable: Boolean? = null,
+        override val label: String = when (enable) {
+            true -> "Taschenlampe an"
+            false -> "Taschenlampe aus"
+            null -> "Taschenlampe umschalten"
+        }
+    ) : AssistantAction
+    data class AdjustVolume(
+        val mode: String,
+        override val label: String = "Lautstärke: $mode"
+    ) : AssistantAction
+    data class MediaControl(
+        val command: String,
+        override val label: String = "Mediensteuerung: $command"
+    ) : AssistantAction
+    data class SetTimer(
+        val durationSeconds: Int,
+        val timerLabel: String? = null,
+        override val label: String = "Timer stellen (${durationSeconds}s)"
+    ) : AssistantAction
+    data class SetAlarm(
+        val hour: Int,
+        val minute: Int,
+        val alarmLabel: String? = null,
+        override val label: String = String.format("Wecker %02d:%02d", hour, minute)
+    ) : AssistantAction
+    data class CreateCalendarEvent(
+        val title: String,
+        val minutesFromNow: Int? = null,
+        override val label: String = "Kalender-Termin: $title"
+    ) : AssistantAction
+    data class OpenWebSearch(
+        val queryOrUrl: String,
+        val platform: String = "WEB",
+        override val label: String = "$platform-Suche: $queryOrUrl"
+    ) : AssistantAction
+    data class CopyToClipboard(
+        val text: String,
+        override val label: String = "In Zwischenablage kopieren"
+    ) : AssistantAction
+    data class PrepareDial(
+        val phoneNumber: String,
+        override val label: String = "Nummer wählen: $phoneNumber"
+    ) : AssistantAction
+    data class SaveMemory(
+        val content: String,
+        val category: String = "FAKT",
+        override val label: String = "Erinnerung speichern"
+    ) : AssistantAction
+    data class WaitMillis(
+        val durationMs: Long = 600L,
+        override val label: String = "Kurz warten (${durationMs}ms)"
+    ) : AssistantAction
+    data class MultiStepPlan(
+        val planTitle: String,
+        val steps: List<AssistantAction>,
+        override val label: String = "Mehrstufen-Plan: $planTitle (${steps.size} Schritte)"
+    ) : AssistantAction
     data class TapCoordinates(val xRatio: Float, val yRatio: Float, override val label: String = "Auf Bildschirm tippen") : AssistantAction
     data class Scroll(
         val forward: Boolean,
@@ -90,6 +172,9 @@ data class AiInterpretationResult(
     val proposedAction: AssistantAction,
     val isSensitive: Boolean,
     val sensitivityReason: String? = null,
+    val thoughtSummary: String? = null,
+    val rememberedFact: String? = null,
+    val rememberedCategory: String? = null,
     val isPlaceholder: Boolean = false,
     val firebaseNotice: String = AiRepository.DEFAULT_FIREBASE_NOTICE
 )
@@ -117,18 +202,21 @@ interface AiRepository {
 
     fun streamChat(
         history: List<ChatTurn>,
-        userMessage: String
+        userMessage: String,
+        userContext: AiUserContext = AiUserContext()
     ): Flow<String>
 
     suspend fun interpretCommand(
         commandText: String,
-        activeScreenSummary: String? = null
+        activeScreenSummary: String? = null,
+        userContext: AiUserContext = AiUserContext(activeScreenSummary = activeScreenSummary)
     ): AiInterpretationResult
 
     suspend fun analyzeScreenContext(
         screenshotBitmap: Bitmap?,
         uiTreeSummary: String?,
-        userQuestion: String? = null
+        userQuestion: String? = null,
+        userContext: AiUserContext = AiUserContext()
     ): ScreenAnalysisResult
 
     companion object {

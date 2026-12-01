@@ -1,0 +1,130 @@
+{
+  "entities": {
+    "UserPersonalizationProfile": {
+      "title": "UserPersonalizationProfile",
+      "description": "Personalization profile and AI behavior preferences for an authenticated aaZar user",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Preferred user name used by aaZar"
+        },
+        "assistantTone": {
+          "type": "string",
+          "enum": ["FREUNDLICH_SCHLAU", "DIREKT_EFFIZIENT", "HUMORVOLL", "AUSFUEHRLICH"],
+          "description": "Preferred AI response personality"
+        },
+        "customInstructions": {
+          "type": "string",
+          "description": "User-authored instructions for how aaZar should think and respond"
+        },
+        "noiseFilterLevel": {
+          "type": "integer",
+          "description": "Microphone noise-vs-speech discrimination strictness (1 to 3)"
+        },
+        "preferredModel": {
+          "type": "string",
+          "description": "Preferred Gemini model ID"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created (FieldValue.serverTimestamp())"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated (FieldValue.serverTimestamp())"
+        }
+      },
+      "required": ["userId", "displayName", "assistantTone", "customInstructions", "noiseFilterLevel", "preferredModel", "createdAt", "updatedAt"]
+    },
+    "MemoryFact": {
+      "title": "MemoryFact",
+      "description": "Long-term persistent memory item learned or saved for the user",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID"
+        },
+        "content": {
+          "type": "string",
+          "description": "Remembered fact, preference, or context"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["FAKT", "VORLIEBE", "AUFGABE", "KONTEXT"],
+          "description": "Memory category"
+        },
+        "importance": {
+          "type": "integer",
+          "description": "Importance score from 1 to 5"
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether the memory is pinned as high-priority"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp at creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp at last update"
+        }
+      },
+      "required": ["userId", "content", "category", "importance", "pinned", "createdAt", "updatedAt"]
+    },
+    "CloudChatMessage": {
+      "title": "CloudChatMessage",
+      "description": "Persisted conversation turn in aaZar chat history",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "model"],
+          "description": "Speaker role"
+        },
+        "text": {
+          "type": "string",
+          "description": "Message body text"
+        },
+        "thoughtSummary": {
+          "type": "string",
+          "description": "Optional reasoning summary attached to assistant responses"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp at creation"
+        }
+      },
+      "required": ["userId", "role", "text", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/{profileId}": {
+      "schema": { "$ref": "#/entities/UserPersonalizationProfile" },
+      "description": "User personalization profile document (preferences)"
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryFact" },
+      "description": "User long-term AI memories"
+    },
+    "/users/{userId}/chatMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/CloudChatMessage" },
+      "description": "Persistent user chat turns"
+    }
+  }
+}

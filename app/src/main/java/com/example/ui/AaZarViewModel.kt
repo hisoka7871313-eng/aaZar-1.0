@@ -1,23 +1,34 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.accessibility.AccessibilityBridge
 import com.example.accessibility.LiveScreenSnapshot
 import com.example.data.ai.AiConnectionStatus
 import com.example.data.ai.AiInterpretationResult
 import com.example.data.ai.AiRepository
+import com.example.data.ai.AiUserContext
 import com.example.data.ai.AssistantAction
 import com.example.data.ai.ChatTurn
 import com.example.data.ai.FirebaseAiRepository
+import com.example.data.ai.GeminiChatService
 import com.example.data.ai.ScreenAnalysisResult
+import com.example.data.cloud.AaZarCloudRepository
+import com.example.data.cloud.AssistantTone
+import com.example.data.cloud.MemoryCategory
+import com.example.data.cloud.MemoryFact
+import com.example.data.cloud.UserPersonalizationProfile
 import com.example.data.local.AaZarDatabase
 import com.example.data.local.AaZarSettings
 import com.example.data.local.CommandHistoryEntity
@@ -32,31 +43,38 @@ import com.example.overlay.OverlayVisualEffect
 import com.example.screencapture.ScreenCaptureBridge
 import com.example.screencapture.ScreenCaptureService
 import com.example.system.AppUsageStatsProvider
+import com.example.system.DeviceActionExecutor
 import com.example.system.DeviceStatsSummary
 import com.example.system.PermissionChecker
 import com.example.system.PermissionStatusSnapshot
 import com.example.system.SupportedAppInfo
 import com.example.voice.VoiceController
+import com.example.voice.VoiceNoiseTelemetry
 import com.example.voice.VoiceUiState
 import com.example.voice.WakeWordBridge
 import com.example.voice.WakeWordForegroundService
+import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
     val isUser: Boolean,
     val text: String,
+    val thoughtSummary: String? = null,
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -79,6 +97,7 @@ data class AaZarDashboardState(
     val permissions: PermissionStatusSnapshot = PermissionChecker.snapshotPlaceholder(),
     val aiStatus: AiConnectionStatus = AiConnectionStatus(),
     val voiceState: VoiceUiState = VoiceUiState.Idle,
+    val voiceNoiseTelemetry: VoiceNoiseTelemetry = VoiceNoiseTelemetry(),
     val isAccessibilityConnected: Boolean = false,
     val isOverlayActive: Boolean = false,
     val isWakeWordActive: Boolean = false,
@@ -94,6 +113,7 @@ data class AaZarDashboardState(
     val chatState: ChatUiState = ChatUiState.Idle,
     val capturedBitmap: Bitmap? = null,
     val captureStatusMessage: String? = null,
+    val isContinuousCaptureActive: Boolean = false,
     val voluntaryUiTreeSummary: String? = null,
     val screenAnalysisState: ScreenAnalysisUiState = ScreenAnalysisUiState.Idle,
     val supportedApps: List<SupportedAppInfo> = emptyList(),
@@ -103,14 +123,24 @@ data class AaZarDashboardState(
     val deviceNotifications: List<DeviceNotificationItem> = emptyList(),
     val deviceStats: DeviceStatsSummary = DeviceStatsSummary(),
     val highlightedScreenText: String? = null,
-    val liveScreenSnapshot: LiveScreenSnapshot? = null
+    val liveScreenSnapshot: LiveScreenSnapshot? = null,
+    val currentUserId: String = "",
+    val currentUserEmail: String? = null,
+    val userProfile: UserPersonalizationProfile = UserPersonalizationProfile(),
+    val memories: List<MemoryFact> = emptyList(),
+    val cloudErrorMessage: String? = null
 )
 
 private fun PermissionChecker.snapshotPlaceholder() = PermissionStatusSnapshot()
 
-class AaZarViewModel(application: Application) : AndroidViewModel(application) {
+class AaZarViewModel(
+    private val appContext: Context,
+    private val cloudRepository: AaZarCloudRepository,
+    private val currentUserId: String,
+    private val currentUserEmail: String?,
+    private val currentUserDisplayName: String?
+) : ViewModel() {
 
-    private val appContext = application.applicationContext
     private val aiRepository: AiRepository = FirebaseAiRepository()
     private val database = AaZarDatabase.getInstance(appContext)
     private val historyRepository = CommandHistoryRepository(database.commandHistoryDao())
@@ -134,16 +164,70 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
     private val _commandErrorMessage = MutableStateFlow<String?>(null)
     private val _executionMessage = MutableStateFlow<String?>(null)
     private val _pendingSensitive = MutableStateFlow<AiInterpretationResult?>(null)
-    private val _chatMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
     private val _chatState = MutableStateFlow<ChatUiState>(ChatUiState.Idle)
     private val _voluntaryUiTreeSummary = MutableStateFlow<String?>(null)
     private val _screenAnalysisState = MutableStateFlow<ScreenAnalysisUiState>(ScreenAnalysisUiState.Idle)
     private val _emergencyBanner = MutableStateFlow<String?>(null)
     private val _deviceStats = MutableStateFlow(DeviceStatsSummary())
+    private val _cloudError = MutableStateFlow<String?>(null)
 
     private var activeCommandJob: Job? = null
     private var activeChatJob: Job? = null
     private var activeScreenJob: Job? = null
+
+    private fun rethrowIfPureCancellation(error: Throwable) {
+        val hasFirestoreCause = generateSequence(error) { it.cause }
+            .any { it is FirebaseFirestoreException }
+        if (!hasFirestoreCause && error is CancellationException) {
+            throw error
+        }
+    }
+
+    private val profileFlow = cloudRepository.observeProfile(currentUserId)
+        .map { loaded ->
+            loaded ?: UserPersonalizationProfile(
+                userId = currentUserId,
+                displayName = currentUserDisplayName.orEmpty(),
+                assistantTone = AssistantTone.FREUNDLICH_SCHLAU.name,
+                noiseFilterLevel = 2,
+                preferredModel = GeminiChatService.PRIMARY_MODEL
+            )
+        }
+        .catch { error ->
+            rethrowIfPureCancellation(error)
+            _cloudError.value = "Profil-Synchronisierung fehlgeschlagen: ${error.localizedMessage ?: "Unbekannter Fehler"}"
+            emit(
+                UserPersonalizationProfile(
+                    userId = currentUserId,
+                    displayName = currentUserDisplayName.orEmpty()
+                )
+            )
+        }
+
+    private val memoriesFlow = cloudRepository.observeMemories(currentUserId)
+        .catch { error ->
+            rethrowIfPureCancellation(error)
+            _cloudError.value = "Erinnerungen konnten nicht geladen werden: ${error.localizedMessage ?: "Fehler"}"
+            emit(emptyList())
+        }
+
+    private val cloudChatMessagesFlow = cloudRepository.observeChatMessages(currentUserId)
+        .map { cloudMsgs ->
+            cloudMsgs.map { msg ->
+                ChatMessage(
+                    id = msg.id.ifBlank { "${msg.role}_${msg.createdAt?.seconds ?: 0}_${msg.text.hashCode()}" },
+                    isUser = msg.isUserTurn,
+                    text = msg.text,
+                    thoughtSummary = msg.thoughtSummary,
+                    timestamp = msg.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+                )
+            }
+        }
+        .catch { error ->
+            rethrowIfPureCancellation(error)
+            _cloudError.value = "Chat-Verlauf konnte nicht synchronisiert werden: ${error.localizedMessage ?: "Fehler"}"
+            emit(emptyList())
+        }
 
     private val coreFlows = combine(
         preferencesRepository.settings,
@@ -176,7 +260,7 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val chatAndBannerFlows = combine(
-        _chatMessages,
+        cloudChatMessagesFlow,
         _chatState,
         _emergencyBanner,
         historyRepository.history
@@ -187,11 +271,20 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
     private val screenFlows = combine(
         ScreenCaptureBridge.capturedBitmap,
         ScreenCaptureBridge.captureStatus,
+        ScreenCaptureBridge.isContinuousActive,
         _voluntaryUiTreeSummary,
         _screenAnalysisState,
         _supportedApps
-    ) { bitmap, captureMsg, uiTree, analysisState, apps ->
-        ScreenSlice(bitmap, captureMsg, uiTree, analysisState, apps)
+    ) { arr ->
+        @Suppress("UNCHECKED_CAST")
+        ScreenSlice(
+            bitmap = arr[0] as Bitmap?,
+            captureMsg = arr[1] as String?,
+            isContinuous = arr[2] as Boolean,
+            uiTree = arr[3] as String?,
+            analysisState = arr[4] as ScreenAnalysisUiState,
+            apps = arr[5] as List<SupportedAppInfo>
+        )
     }
 
     private val insightsFlows = combine(
@@ -202,6 +295,15 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         AccessibilityBridge.liveScreenSnapshot
     ) { notifConnected, notifications, stats, highlighted, liveSnapshot ->
         InsightsSlice(notifConnected, notifications, stats, highlighted, liveSnapshot)
+    }
+
+    private val cloudAndAudioFlows = combine(
+        profileFlow,
+        memoriesFlow,
+        _cloudError,
+        voiceController.noiseTelemetry
+    ) { profile, memories, cloudErr, noiseTelemetry ->
+        CloudAndAudioSlice(profile, memories, cloudErr, noiseTelemetry)
     }
 
     private val baseStateFlow = combine(
@@ -231,36 +333,51 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
             chatState = chatHist.chatState,
             capturedBitmap = scr.bitmap,
             captureStatusMessage = scr.captureMsg,
+            isContinuousCaptureActive = scr.isContinuous,
             voluntaryUiTreeSummary = scr.uiTree,
             screenAnalysisState = scr.analysisState,
             supportedApps = scr.apps,
             history = chatHist.history,
-            emergencyBannerMessage = chatHist.banner
+            emergencyBannerMessage = chatHist.banner,
+            currentUserId = currentUserId,
+            currentUserEmail = currentUserEmail
         )
     }
 
     val uiState = combine(
         baseStateFlow,
-        insightsFlows
-    ) { base, insights ->
+        insightsFlows,
+        cloudAndAudioFlows
+    ) { base, insights, cloudAudio ->
         base.copy(
             isNotificationListenerConnected = insights.notifConnected,
             deviceNotifications = insights.notifications,
             deviceStats = insights.stats,
             highlightedScreenText = insights.highlighted,
-            liveScreenSnapshot = insights.liveSnapshot
+            liveScreenSnapshot = insights.liveSnapshot,
+            userProfile = cloudAudio.profile,
+            memories = cloudAudio.memories,
+            cloudErrorMessage = cloudAudio.cloudErr,
+            voiceNoiseTelemetry = cloudAudio.noiseTelemetry
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = AaZarDashboardState(
             permissions = PermissionChecker.snapshot(appContext),
-            supportedApps = PermissionChecker.queryLaunchableApps(appContext)
+            supportedApps = PermissionChecker.queryLaunchableApps(appContext),
+            currentUserId = currentUserId,
+            currentUserEmail = currentUserEmail,
+            userProfile = UserPersonalizationProfile(
+                userId = currentUserId,
+                displayName = currentUserDisplayName.orEmpty()
+            )
         )
     )
 
     init {
         observePreferredModel()
+        observeCloudPersonalization()
         observeOverlayEvents()
         observeWakeWordCommands()
         refreshSystemStatus()
@@ -277,11 +394,120 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun observeCloudPersonalization() {
+        viewModelScope.launch {
+            profileFlow
+                .map { it.noiseFilterLevel }
+                .distinctUntilChanged()
+                .collectLatest { level ->
+                    voiceController.setNoiseFilterLevel(level)
+                    WakeWordBridge.setNoiseFilterLevel(level)
+                }
+        }
+    }
+
+    private fun buildAiUserContext(activeScreenSummary: String?): AiUserContext {
+        val snapshot = uiState.value
+        val allowScreen = snapshot.settings.allowScreenContextAnalysis
+        val sortedMemories = snapshot.memories.sortedWith(
+            compareByDescending<MemoryFact> { it.pinned }.thenByDescending { it.importance }
+        )
+        return AiUserContext(
+            userDisplayName = snapshot.userProfile.displayName.ifBlank {
+                currentUserDisplayName.orEmpty()
+            },
+            assistantTone = snapshot.userProfile.resolvedTone,
+            customInstructions = snapshot.userProfile.customInstructions,
+            memories = sortedMemories,
+            recentChatHistory = snapshot.chatMessages.takeLast(14).map {
+                ChatTurn(isUser = it.isUser, text = it.text)
+            },
+            activeScreenSummary = if (allowScreen) activeScreenSummary else null,
+            liveScreenBitmap = if (allowScreen) ScreenCaptureBridge.capturedBitmap.value else null,
+            deviceHealthSummary = DeviceActionExecutor.getDeviceHealthSummary(appContext),
+            installedAppsHint = snapshot.supportedApps.take(18).joinToString(", ") { it.label },
+            activeNotificationsHint = if (snapshot.permissions.notificationListenerEnabled) {
+                NotificationBridge.summarizeNotifications()
+            } else null
+        )
+    }
+
     fun setPreferredGeminiModel(modelName: String) {
         aiRepository.setPreferredModel(modelName)
         viewModelScope.launch {
             preferencesRepository.setPreferredGeminiModel(modelName)
+            val current = uiState.value.userProfile
+            cloudRepository.saveOrUpdateProfile(current.copy(preferredModel = modelName))
         }
+    }
+
+    fun savePersonalizationProfile(
+        displayName: String,
+        tone: AssistantTone,
+        customInstructions: String,
+        noiseFilterLevel: Int
+    ) {
+        voiceController.setNoiseFilterLevel(noiseFilterLevel)
+        WakeWordBridge.setNoiseFilterLevel(noiseFilterLevel)
+        viewModelScope.launch {
+            val current = uiState.value.userProfile
+            val updated = current.copy(
+                userId = currentUserId,
+                displayName = displayName.trim().take(60),
+                assistantTone = tone.name,
+                customInstructions = customInstructions.trim().take(1000),
+                noiseFilterLevel = noiseFilterLevel.coerceIn(1, 3),
+                preferredModel = uiState.value.settings.preferredGeminiModel
+            )
+            cloudRepository.saveOrUpdateProfile(updated).onFailure { err ->
+                _cloudError.value = "Profil konnte nicht gespeichert werden: ${err.localizedMessage}"
+            }.onSuccess {
+                _cloudError.value = null
+                _executionMessage.value = "Personalisierung gespeichert."
+            }
+        }
+    }
+
+    fun addMemory(
+        content: String,
+        category: MemoryCategory = MemoryCategory.FAKT,
+        importance: Int = 3,
+        pinned: Boolean = false
+    ) {
+        val cleaned = content.trim()
+        if (cleaned.isBlank()) return
+        viewModelScope.launch {
+            cloudRepository.addMemoryFact(
+                content = cleaned,
+                category = category,
+                importance = importance,
+                pinned = pinned
+            ).onFailure { err ->
+                _cloudError.value = "Erinnerung konnte nicht gespeichert werden: ${err.localizedMessage}"
+            }.onSuccess {
+                _cloudError.value = null
+            }
+        }
+    }
+
+    fun toggleMemoryPinned(memoryId: String, pinned: Boolean) {
+        viewModelScope.launch {
+            cloudRepository.toggleMemoryPinned(memoryId, pinned).onFailure { err ->
+                _cloudError.value = "Pin-Status fehlgeschlagen: ${err.localizedMessage}"
+            }
+        }
+    }
+
+    fun deleteMemory(memoryId: String) {
+        viewModelScope.launch {
+            cloudRepository.deleteMemoryFact(memoryId).onFailure { err ->
+                _cloudError.value = "Löschen fehlgeschlagen: ${err.localizedMessage}"
+            }
+        }
+    }
+
+    fun dismissCloudError() {
+        _cloudError.value = null
     }
 
     fun setAppCheckActive(active: Boolean) {
@@ -397,37 +623,47 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         if (trimmed.isBlank()) return
 
         activeChatJob?.cancel()
-        val priorHistory = _chatMessages.value.map { ChatTurn(isUser = it.isUser, text = it.text) }
-        _chatMessages.value = _chatMessages.value + ChatMessage(isUser = true, text = trimmed)
+        val priorHistory = uiState.value.chatMessages.map { ChatTurn(isUser = it.isUser, text = it.text) }
         _chatState.value = ChatUiState.Loading
-        OverlayStateBridge.updateStatus("Gemini antwortet…")
+        OverlayStateBridge.updateStatus("aaZar denkt…")
 
         activeChatJob = viewModelScope.launch {
-            var latestReply = ""
+            cloudRepository.saveChatMessage(isUser = true, text = trimmed).onFailure { err ->
+                _cloudError.value = "Nachricht konnte nicht synchronisiert werden: ${err.localizedMessage}"
+            }
+
+            var latestRaw = ""
             try {
                 val liveSummary = if (uiState.value.settings.allowScreenContextAnalysis) {
                     AccessibilityBridge.captureVisibleUiSummaryOnRequest()
                 } else null
-                val promptForGemini = if (!liveSummary.isNullOrBlank()) {
-                    "[Live-Bildschirmkontext:\n$liveSummary]\n\nNutzer: $trimmed"
-                } else {
-                    trimmed
+                val userContext = buildAiUserContext(liveSummary)
+
+                aiRepository.streamChat(priorHistory, trimmed, userContext).collect { accumulated ->
+                    latestRaw = accumulated
+                    val (cleanedPartial, _) = GeminiChatService.extractMemoryTag(accumulated)
+                    _chatState.value = ChatUiState.Streaming(cleanedPartial)
                 }
-                aiRepository.streamChat(priorHistory, promptForGemini).collect { accumulated ->
-                    latestReply = accumulated
-                    _chatState.value = ChatUiState.Streaming(accumulated)
-                }
-                if (latestReply.isNotBlank()) {
-                    _chatMessages.value = _chatMessages.value + ChatMessage(isUser = false, text = latestReply)
+                val (cleanReply, extractedMemory) = GeminiChatService.extractMemoryTag(latestRaw)
+                if (cleanReply.isNotBlank()) {
                     _chatState.value = ChatUiState.Idle
+                    cloudRepository.saveChatMessage(isUser = false, text = cleanReply)
+                    if (extractedMemory != null) {
+                        val cat = MemoryCategory.fromRaw(extractedMemory.first)
+                        cloudRepository.addMemoryFact(
+                            content = extractedMemory.second,
+                            category = cat,
+                            importance = 4
+                        )
+                    }
                     if (uiState.value.settings.ttsResponsesEnabled) {
-                        voiceController.speak(latestReply)
+                        voiceController.speak(cleanReply)
                     }
                     recordHistoryIfAllowed(
                         command = trimmed,
                         intent = "Gemini Chat",
-                        response = latestReply,
-                        status = "Antwort erhalten",
+                        response = cleanReply,
+                        status = "Antwort gespeichert",
                         sensitive = false,
                         placeholder = false
                     )
@@ -449,8 +685,12 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearChat() {
         activeChatJob?.cancel()
-        _chatMessages.value = emptyList()
         _chatState.value = ChatUiState.Idle
+        viewModelScope.launch {
+            cloudRepository.clearChatMessages().onFailure { err ->
+                _cloudError.value = "Chat-Verlauf konnte nicht geleert werden: ${err.localizedMessage}"
+            }
+        }
     }
 
     fun submitCommand(rawCommand: String) {
@@ -462,7 +702,7 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
             _isProcessingCommand.value = true
             _commandErrorMessage.value = null
             _emergencyBanner.value = null
-            OverlayStateBridge.updateStatus("Analysiert…")
+            OverlayStateBridge.updateStatus("aaZar denkt nach…")
 
             try {
                 val liveScreenContext = if (uiState.value.settings.allowScreenContextAnalysis) {
@@ -470,11 +710,29 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     null
                 }
+                val userContext = buildAiUserContext(liveScreenContext)
                 val interpretation = aiRepository.interpretCommand(
                     commandText = trimmed,
-                    activeScreenSummary = liveScreenContext
+                    activeScreenSummary = liveScreenContext,
+                    userContext = userContext
                 )
                 _latestInterpretation.value = interpretation
+
+                cloudRepository.saveChatMessage(isUser = true, text = trimmed)
+                cloudRepository.saveChatMessage(
+                    isUser = false,
+                    text = interpretation.assistantReply,
+                    thoughtSummary = interpretation.thoughtSummary
+                )
+
+                val autoFact = interpretation.rememberedFact?.takeIf { it.isNotBlank() }
+                if (autoFact != null) {
+                    cloudRepository.addMemoryFact(
+                        content = autoFact,
+                        category = MemoryCategory.fromRaw(interpretation.rememberedCategory),
+                        importance = 4
+                    )
+                }
 
                 if (uiState.value.settings.ttsResponsesEnabled) {
                     voiceController.speak(interpretation.assistantReply)
@@ -651,6 +909,15 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
                     "Kein passendes Element „${action.targetText}“ auf dem Bildschirm gefunden."
                 }
             }
+            is AssistantAction.LongPressTarget -> {
+                if (!AccessibilityBridge.isConnected.value) {
+                    "Bedienungshilfe ist nicht aktiviert."
+                } else if (AccessibilityBridge.longPressNodeByText(action.targetText)) {
+                    "Element „${action.targetText}“ lange gedrückt."
+                } else {
+                    "Element „${action.targetText}“ konnte nicht lange gedrückt werden."
+                }
+            }
             is AssistantAction.MoveDotTo -> {
                 if (!_permissions.value.overlayGranted) {
                     "Bitte erlaube zuerst „Über anderen Apps einblenden“, damit aaZar sich direkt auf dem Bildschirm bewegen kann."
@@ -747,11 +1014,55 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 summary
             }
+            is AssistantAction.ShowDeviceHealth -> DeviceActionExecutor.getDeviceHealthSummary(appContext)
+            is AssistantAction.ToggleFlashlight -> DeviceActionExecutor.toggleFlashlight(appContext, action.enable)
+            is AssistantAction.AdjustVolume -> DeviceActionExecutor.adjustVolume(appContext, action.mode)
+            is AssistantAction.MediaControl -> DeviceActionExecutor.mediaControl(appContext, action.command)
+            is AssistantAction.SetTimer -> DeviceActionExecutor.setTimer(appContext, action.durationSeconds, action.timerLabel)
+            is AssistantAction.SetAlarm -> DeviceActionExecutor.setAlarm(appContext, action.hour, action.minute, action.alarmLabel)
+            is AssistantAction.CreateCalendarEvent -> DeviceActionExecutor.createCalendarEvent(appContext, action.title, action.minutesFromNow)
+            is AssistantAction.OpenWebSearch -> DeviceActionExecutor.openWebSearch(appContext, action.queryOrUrl, action.platform)
+            is AssistantAction.CopyToClipboard -> DeviceActionExecutor.copyToClipboard(appContext, action.text)
+            is AssistantAction.PrepareDial -> DeviceActionExecutor.prepareDial(appContext, action.phoneNumber)
+            is AssistantAction.SaveMemory -> {
+                cloudRepository.addMemoryFact(
+                    content = action.content,
+                    category = MemoryCategory.fromRaw(action.category),
+                    importance = 4
+                ).fold(
+                    onSuccess = { "Dauerhaft gemerkt: „${action.content}“." },
+                    onFailure = { "Konnte Erinnerung nicht speichern: ${it.localizedMessage}" }
+                )
+            }
+            is AssistantAction.WaitMillis -> {
+                delay(action.durationMs)
+                "Kurz gewartet (${action.durationMs}ms)."
+            }
+            is AssistantAction.MultiStepPlan -> {
+                val outcomes = mutableListOf<String>()
+                for ((idx, step) in action.steps.withIndex()) {
+                    if (step is AssistantAction.SensitiveActionDraft) {
+                        _pendingSensitive.value = AiInterpretationResult(
+                            recognizedCommand = step.label,
+                            assistantReply = "Mehrstufen-Plan pausiert vor sensibler Aktion.",
+                            proposedAction = step,
+                            isSensitive = true
+                        )
+                        outcomes.add("${idx + 1}. Bestätigung erforderlich")
+                        break
+                    }
+                    outcomes.add("${idx + 1}. ${executeAction(step)}")
+                    if (step !is AssistantAction.WaitMillis) {
+                        delay(260L)
+                    }
+                }
+                outcomes.joinToString("\n")
+            }
             is AssistantAction.SensitiveActionDraft -> "Wartet auf ausdrückliche Nutzerbestätigung."
         }
     }
 
-    fun handleMediaProjectionResult(resultCode: Int, data: Intent?) {
+    fun handleMediaProjectionResult(resultCode: Int, data: Intent?, continuous: Boolean = true) {
         if (!uiState.value.settings.allowScreenContextAnalysis) {
             ScreenCaptureBridge.reportError("Bildschirmkontext-Analyse ist im Datenschutzbereich deaktiviert.")
             return
@@ -760,7 +1071,15 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
             ScreenCaptureBridge.reportError("Bildschirmfreigabe abgebrochen.")
             return
         }
-        ScreenCaptureService.startOneShot(appContext, resultCode, data)
+        if (continuous) {
+            ScreenCaptureService.startContinuous(appContext, resultCode, data)
+        } else {
+            ScreenCaptureService.startOneShot(appContext, resultCode, data)
+        }
+    }
+
+    fun stopContinuousScreenCapture() {
+        ScreenCaptureService.stop(appContext)
     }
 
     fun loadPickedScreenshotUri(uri: Uri) {
@@ -816,10 +1135,12 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val liveSummary = _voluntaryUiTreeSummary.value
                     ?: AccessibilityBridge.captureVisibleUiSummaryOnRequest()
+                val userContext = buildAiUserContext(liveSummary)
                 val result = aiRepository.analyzeScreenContext(
                     screenshotBitmap = ScreenCaptureBridge.capturedBitmap.value,
                     uiTreeSummary = liveSummary,
-                    userQuestion = userQuestion.takeIf { it.isNotBlank() }
+                    userQuestion = userQuestion.takeIf { it.isNotBlank() },
+                    userContext = userContext
                 )
                 _screenAnalysisState.value = ScreenAnalysisUiState.Success(result)
                 if (uiState.value.settings.ttsResponsesEnabled) {
@@ -844,6 +1165,7 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearCapturedScreen() {
+        ScreenCaptureService.stop(appContext)
         ScreenCaptureBridge.clearBitmap()
         _voluntaryUiTreeSummary.value = null
         _screenAnalysisState.value = ScreenAnalysisUiState.Idle
@@ -885,6 +1207,7 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
                     preferencesRepository.setWakeWordEnabled(false)
                     return@launch
                 }
+                WakeWordBridge.setNoiseFilterLevel(uiState.value.userProfile.noiseFilterLevel)
                 WakeWordForegroundService.start(appContext)
                 preferencesRepository.setWakeWordEnabled(true)
             } else {
@@ -927,11 +1250,11 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
     fun clearAllLocalData() {
         viewModelScope.launch {
             clearCapturedScreen()
-            clearChat()
             historyRepository.clearAll()
+            cloudRepository.deleteAllUserCloudData()
             _latestInterpretation.value = null
             _commandErrorMessage.value = null
-            _executionMessage.value = "Alle lokalen Daten und Bildschirmpuffer wurden gelöscht."
+            _executionMessage.value = "Alle lokalen Daten, Erinnerungen, Chatverlauf und Bildschirmpuffer wurden gelöscht."
         }
     }
 
@@ -950,8 +1273,22 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             preferencesRepository.setWakeWordEnabled(false)
         }
-        _emergencyBanner.value = "Alle laufenden Aktionen, Gemini-Anfragen, Mikrofondienste und Gesten wurden sofort gestoppt."
+        _emergencyBanner.value = "Alle laufenden Aktionen, Gemini-Anfragen, Bildschirmaufnahme und Mikrofondienste wurden gestoppt."
         _executionMessage.value = "Not-Stopp ausgeführt."
+    }
+
+    suspend fun prepareForSignOut() {
+        withContext(NonCancellable) {
+            activeCommandJob?.cancel()
+            activeChatJob?.cancel()
+            activeScreenJob?.cancel()
+            voiceController.cancelListeningAndSpeech()
+            WakeWordForegroundService.stop(appContext)
+            ScreenCaptureService.stop(appContext)
+            FloatingAssistantService.stop(appContext)
+            preferencesRepository.setWakeWordEnabled(false)
+            preferencesRepository.setFloatingDotEnabled(false)
+        }
     }
 
     fun dismissBanner() {
@@ -1018,6 +1355,7 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
     private data class ScreenSlice(
         val bitmap: Bitmap?,
         val captureMsg: String?,
+        val isContinuous: Boolean,
         val uiTree: String?,
         val analysisState: ScreenAnalysisUiState,
         val apps: List<SupportedAppInfo>
@@ -1030,4 +1368,31 @@ class AaZarViewModel(application: Application) : AndroidViewModel(application) {
         val highlighted: String?,
         val liveSnapshot: LiveScreenSnapshot?
     )
+
+    private data class CloudAndAudioSlice(
+        val profile: UserPersonalizationProfile,
+        val memories: List<MemoryFact>,
+        val cloudErr: String?,
+        val noiseTelemetry: VoiceNoiseTelemetry
+    )
+
+    companion object {
+        fun factory(
+            application: Application,
+            userId: String,
+            userEmail: String?,
+            userName: String?
+        ): ViewModelProvider.Factory = viewModelFactory {
+            initializer {
+                val context = application.applicationContext
+                AaZarViewModel(
+                    appContext = context,
+                    cloudRepository = AaZarCloudRepository(context),
+                    currentUserId = userId,
+                    currentUserEmail = userEmail,
+                    currentUserDisplayName = userName
+                )
+            }
+        }
+    }
 }

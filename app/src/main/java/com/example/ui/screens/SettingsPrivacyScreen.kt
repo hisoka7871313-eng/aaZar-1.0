@@ -4,6 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,24 +19,35 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AccessibilityNew
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.QueryStats
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -42,32 +55,49 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.data.ai.GeminiChatService
+import com.example.data.cloud.AssistantTone
+import com.example.data.cloud.MemoryCategory
 import com.example.ui.AaZarDashboardState
 import com.example.ui.components.EmergencyStopButton
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.AaZarBlueBright
 import com.example.ui.theme.AaZarBlueContainer
 import com.example.ui.theme.AaZarBluePrimary
+import com.example.ui.theme.AaZarCharcoal
 import com.example.ui.theme.AaZarCyanAccent
 import com.example.ui.theme.AaZarDanger
 import com.example.ui.theme.AaZarOutline
 import com.example.ui.theme.AaZarSuccess
 import com.example.ui.theme.AaZarSurface
+import com.example.ui.theme.AaZarSurfaceElevated
 import com.example.ui.theme.AaZarTextPrimary
 import com.example.ui.theme.AaZarTextSecondary
 import com.example.ui.theme.AaZarWarning
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsPrivacyScreen(
     state: AaZarDashboardState,
     onSelectGeminiModel: (String) -> Unit,
+    onSavePersonalization: (String, AssistantTone, String, Int) -> Unit,
+    onAddMemory: (String, MemoryCategory, Boolean) -> Unit,
+    onToggleMemoryPinned: (String, Boolean) -> Unit,
+    onDeleteMemory: (String) -> Unit,
+    onSignOut: () -> Unit,
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
@@ -84,6 +114,26 @@ fun SettingsPrivacyScreen(
     onEmergencyStopAll: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var displayNameInput by rememberSaveable { mutableStateOf(state.userProfile.displayName) }
+    var selectedTone by remember { mutableStateOf(state.userProfile.resolvedTone) }
+    var customInstrInput by rememberSaveable { mutableStateOf(state.userProfile.customInstructions) }
+    var noiseLevel by rememberSaveable { mutableIntStateOf(state.userProfile.noiseFilterLevel) }
+
+    LaunchedEffect(
+        state.userProfile.displayName,
+        state.userProfile.assistantTone,
+        state.userProfile.customInstructions,
+        state.userProfile.noiseFilterLevel
+    ) {
+        displayNameInput = state.userProfile.displayName
+        selectedTone = state.userProfile.resolvedTone
+        customInstrInput = state.userProfile.customInstructions
+        noiseLevel = state.userProfile.noiseFilterLevel
+    }
+
+    var newMemoryText by rememberSaveable { mutableStateOf("") }
+    var newMemoryCategory by remember { mutableStateOf(MemoryCategory.FAKT) }
+
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
@@ -95,7 +145,285 @@ fun SettingsPrivacyScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // 1. Gemini Connection Status
+            // 0. Google Account & Cloud Sync
+            item {
+                SectionCard(title = "Google-Konto & Cloud-Sync") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Person,
+                                contentDescription = "Angemeldetes Konto",
+                                tint = AaZarCyanAccent
+                            )
+                            Column {
+                                Text(
+                                    text = state.userProfile.displayName.ifBlank { "Google-Konto verbunden" },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = AaZarTextPrimary
+                                )
+                                Text(
+                                    text = state.currentUserEmail ?: "UID: ${state.currentUserId.take(12)}…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AaZarTextSecondary
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onSignOut,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AaZarDanger),
+                            border = BorderStroke(1.dp, AaZarDanger.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("settings_sign_out_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Abmelden")
+                        }
+                    }
+                    Text(
+                        text = "Deine Erinnerungen, Vorlieben und der Chat-Verlauf werden sicher in Firebase Firestore synchronisiert.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AaZarTextSecondary
+                    )
+                }
+            }
+
+            // 1. Personalization & Adaptive Audio Noise Filter
+            item {
+                SectionCard(title = "KI-Personalisierung & Störgeräusch-Filter") {
+                    OutlinedTextField(
+                        value = displayNameInput,
+                        onValueChange = { displayNameInput = it },
+                        label = { Text("Wie soll aaZar dich nennen?") },
+                        singleLine = true,
+                        colors = settingsFieldColors(),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_display_name_input")
+                    )
+
+                    Text(
+                        text = "Gesprächsstil von aaZar",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = AaZarTextPrimary
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AssistantTone.entries.forEach { tone ->
+                            FilterChip(
+                                selected = selectedTone == tone,
+                                onClick = { selectedTone = tone },
+                                label = { Text(tone.germanTitle) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AaZarBlueContainer,
+                                    selectedLabelColor = AaZarBlueBright
+                                )
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = customInstrInput,
+                        onValueChange = { customInstrInput = it },
+                        label = { Text("Eigene Regeln / Hinweise für die KI") },
+                        placeholder = { Text("z. B. Antworte kurz, erinnere mich abends ans Lernen…", color = AaZarTextSecondary) },
+                        maxLines = 3,
+                        colors = settingsFieldColors(),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_custom_instructions_input")
+                    )
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        val levelLabel = when (noiseLevel) {
+                            1 -> "Locker (ruhige Räume)"
+                            3 -> "Streng (laute Umgebung / TV / Straße)"
+                            else -> "Ausgewogen (Standard)"
+                        }
+                        Text(
+                            text = "Sprache-vs-Geräusch-Filter: Stufe $noiseLevel – $levelLabel",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = AaZarTextPrimary
+                        )
+                        Slider(
+                            value = noiseLevel.toFloat(),
+                            onValueChange = { noiseLevel = it.roundToInt().coerceIn(1, 3) },
+                            valueRange = 1f..3f,
+                            steps = 1,
+                            colors = SliderDefaults.colors(
+                                thumbColor = AaZarCyanAccent,
+                                activeTrackColor = AaZarBluePrimary
+                            )
+                        )
+                    }
+
+                    Button(
+                        onClick = {
+                            onSavePersonalization(displayNameInput, selectedTone, customInstrInput, noiseLevel)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = AaZarBluePrimary),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("settings_save_personalization_button")
+                    ) {
+                        Text("Personalisierung & Filter speichern")
+                    }
+                }
+            }
+
+            // 2. Long-Term Memory Manager (Cloud)
+            item {
+                SectionCard(title = "Langzeit-Gedächtnis (${state.memories.size})") {
+                    Text(
+                        text = "aaZar merkt sich wichtige Dinge automatisch aus Gesprächen oder du trägst sie hier direkt ein.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AaZarTextSecondary
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newMemoryText,
+                            onValueChange = { newMemoryText = it },
+                            placeholder = { Text("Neuen Fakt merken…", color = AaZarTextSecondary) },
+                            singleLine = true,
+                            colors = settingsFieldColors(),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_new_memory_input")
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                if (newMemoryText.isNotBlank()) {
+                                    onAddMemory(newMemoryText, newMemoryCategory, false)
+                                    newMemoryText = ""
+                                }
+                            },
+                            enabled = newMemoryText.isNotBlank(),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = AaZarBlueContainer,
+                                contentColor = AaZarCyanAccent
+                            ),
+                            modifier = Modifier
+                                .height(52.dp)
+                                .testTag("settings_add_memory_button")
+                        ) {
+                            Icon(Icons.Filled.Add, contentDescription = "Merker hinzufügen")
+                        }
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        MemoryCategory.entries.forEach { cat ->
+                            FilterChip(
+                                selected = newMemoryCategory == cat,
+                                onClick = { newMemoryCategory = cat },
+                                label = { Text(cat.germanTitle) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AaZarBlueContainer,
+                                    selectedLabelColor = AaZarCyanAccent
+                                )
+                            )
+                        }
+                    }
+
+                    if (state.memories.isEmpty()) {
+                        Text(
+                            text = "Noch keine gespeicherten Erinnerungen. Schreib z. B. im Chat: „Merk dir dass ich montags Training habe.“",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = AaZarTextSecondary
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            state.memories.take(15).forEach { memory ->
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = AaZarSurfaceElevated,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (memory.pinned) AaZarCyanAccent.copy(alpha = 0.6f) else AaZarOutline
+                                    )
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.weight(1f),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Psychology,
+                                                contentDescription = null,
+                                                tint = if (memory.pinned) AaZarCyanAccent else AaZarBlueBright,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Column {
+                                                Text(
+                                                    text = memory.resolvedCategory.germanTitle,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = AaZarCyanAccent
+                                                )
+                                                Text(
+                                                    text = memory.content,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = AaZarTextPrimary
+                                                )
+                                            }
+                                        }
+                                        Row {
+                                            IconButton(
+                                                onClick = { onToggleMemoryPinned(memory.id, !memory.pinned) }
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (memory.pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                                    contentDescription = if (memory.pinned) "Lösen" else "Anheften",
+                                                    tint = if (memory.pinned) AaZarCyanAccent else AaZarTextSecondary
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { onDeleteMemory(memory.id) }
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Delete,
+                                                    contentDescription = "Erinnerung löschen",
+                                                    tint = AaZarDanger
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Gemini Connection Status
             item {
                 SectionCard(title = "Gemini-Verbindungsstatus") {
                     Row(
@@ -176,16 +504,11 @@ fun SettingsPrivacyScreen(
                                     .testTag("model_chip_lite")
                             )
                         }
-                        Text(
-                            text = "Beide Modelle nutzen das kostenlose Free-Tier (keine Abrechnung). Bei Tageslimit oder Überlastung wechselt aaZar automatisch auf ${GeminiChatService.FALLBACK_MODEL}.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AaZarTextSecondary
-                        )
                     }
                 }
             }
 
-            // 2. Permissions Overview
+            // 4. Permissions Overview
             item {
                 SectionCard(title = "Berechtigungsübersicht") {
                     PermissionRow(
@@ -218,7 +541,7 @@ fun SettingsPrivacyScreen(
                     PermissionRow(
                         icon = Icons.Filled.Notifications,
                         title = "Benachrichtigungen",
-                        description = "Zeigt sichtbare Hinweise für aktive Mikrofon- oder Overlay-Dienste.",
+                        description = "Zeigt sichtbare Hinweise für aktive Mikrofon-, Aufnahme- oder Overlay-Dienste.",
                         granted = state.permissions.notificationsGranted,
                         actionLabel = if (state.permissions.notificationsGranted) "Erteilt" else "Erlauben",
                         onAction = onRequestNotificationPermission,
@@ -245,7 +568,7 @@ fun SettingsPrivacyScreen(
                 }
             }
 
-            // 3. Floating Blue Dot Settings
+            // 5. Floating Blue Dot Settings
             item {
                 SectionCard(title = "Schwebender Assistent (blauer Punkt)") {
                     SettingSwitchRow(
@@ -279,7 +602,7 @@ fun SettingsPrivacyScreen(
                 }
             }
 
-            // 4. Voice & Wake Word Settings
+            // 6. Voice & Wake Word Settings
             item {
                 SectionCard(title = "Sprache & Aktivierungswort") {
                     SettingSwitchRow(
@@ -291,7 +614,7 @@ fun SettingsPrivacyScreen(
                     )
                     SettingSwitchRow(
                         title = "Aktivierungswort „aaZar“ (Vordergrunddienst)",
-                        subtitle = "Läuft sichtbar mit Benachrichtigung, da Android dauerhaftes Hintergrund-Lauschen einschränkt.",
+                        subtitle = "Läuft sichtbar mit Benachrichtigung und Störgeräusch-Filter.",
                         checked = state.settings.wakeWordEnabled,
                         onCheckedChange = onToggleWakeWord,
                         testTag = "settings_wakeword_switch"
@@ -299,7 +622,7 @@ fun SettingsPrivacyScreen(
                 }
             }
 
-            // 5. Privacy Center (Datenschutzbereich)
+            // 7. Privacy Center
             item {
                 SectionCard(title = "Datenschutzbereich") {
                     Row(
@@ -320,15 +643,15 @@ fun SettingsPrivacyScreen(
 
                     SettingSwitchRow(
                         title = "Befehlsverlauf lokal speichern",
-                        subtitle = "Speichert Befehle nur lokal auf diesem Gerät (Room-Datenbank).",
+                        subtitle = "Speichert Befehle lokal in Room sowie Chat & Erinnerungen in deinem Google-Konto.",
                         checked = state.settings.saveCommandHistory,
                         onCheckedChange = onToggleSaveHistory,
                         testTag = "privacy_history_switch"
                     )
 
                     SettingSwitchRow(
-                        title = "Freiwillige Bildschirmkontext-Analyse erlauben",
-                        subtitle = "Bildschirmaufnahmen werden niemals dauerhaft gespeichert, sondern sofort aus dem RAM entfernt.",
+                        title = "Bildschirmkontext-Analyse (auch in Drittanbieter-Apps)",
+                        subtitle = "Bildschirmaufnahmen bleiben nur temporär im RAM und werden nie als Bilddatei gespeichert.",
                         checked = state.settings.allowScreenContextAnalysis,
                         onCheckedChange = onToggleAllowScreenAnalysis,
                         testTag = "privacy_screen_switch"
@@ -345,12 +668,12 @@ fun SettingsPrivacyScreen(
                     ) {
                         Icon(Icons.Filled.DeleteForever, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Alle lokalen Daten & Speicher löschen")
+                        Text("Alle Daten, Erinnerungen & Verlauf löschen")
                     }
                 }
             }
 
-            // 6. Install Guide on Android Phone
+            // 8. Install Guide on Android Phone
             item {
                 SectionCard(title = "Installation auf deinem Android-Handy") {
                     Row(
@@ -363,9 +686,9 @@ fun SettingsPrivacyScreen(
                             tint = AaZarBlueBright
                         )
                         Text(
-                            text = "1. Öffne in Google AI Studio das Menü/Einstellungen und wähle „APK exportieren“ (oder ZIP/GitHub-Export).\n" +
-                                "2. Lade die erzeugte APK-Datei auf dein Android-Handy herunter und tippe darauf (Installation aus dieser Quelle ggf. erlauben).\n" +
-                                "3. Öffne aaZar und aktiviere in dieser Reihenfolge: Mikrofon, Overlay-Berechtigung und Bedienungshilfe.",
+                            text = "1. Pushe das Projekt zu GitHub und lade das fertige APK aus dem Workflow-Artefakt.\n" +
+                                "2. Installiere die APK auf deinem Android-Handy und melde dich mit deinem Google-Konto an.\n" +
+                                "3. Aktiviere in den Einstellungen: Mikrofon, Overlay-Berechtigung und Bedienungshilfe.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = AaZarTextSecondary
                         )
@@ -382,6 +705,16 @@ fun SettingsPrivacyScreen(
         }
     }
 }
+
+@Composable
+private fun settingsFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = AaZarBluePrimary,
+    unfocusedBorderColor = AaZarOutline,
+    focusedTextColor = AaZarTextPrimary,
+    unfocusedTextColor = AaZarTextPrimary,
+    focusedContainerColor = AaZarCharcoal,
+    unfocusedContainerColor = AaZarCharcoal
+)
 
 @Composable
 private fun SectionCard(

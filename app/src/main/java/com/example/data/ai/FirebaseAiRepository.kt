@@ -57,17 +57,20 @@ class FirebaseAiRepository(
 
     override fun streamChat(
         history: List<ChatTurn>,
-        userMessage: String
-    ): Flow<String> = chatService.streamChat(history, userMessage)
+        userMessage: String,
+        userContext: AiUserContext
+    ): Flow<String> = chatService.streamChat(history, userMessage, userContext)
 
     override suspend fun interpretCommand(
         commandText: String,
-        activeScreenSummary: String?
-    ): AiInterpretationResult = chatService.interpretCommand(commandText, activeScreenSummary)
+        activeScreenSummary: String?,
+        userContext: AiUserContext
+    ): AiInterpretationResult = chatService.interpretCommand(commandText, activeScreenSummary, userContext)
 
     override suspend fun analyzeScreenContext(
         screenshotBitmap: Bitmap?,
         uiTreeSummary: String?,
-        userQuestion: String?
-    ): ScreenAnalysisResult = chatService.analyzeScreenContext(screenshotBitmap, uiTreeSummary, userQuestion)
+        userQuestion: String?,
+        userContext: AiUserContext
+    ): ScreenAnalysisResult = chatService.analyzeScreenContext(screenshotBitmap, uiTreeSummary, userQuestion, userContext)
 }

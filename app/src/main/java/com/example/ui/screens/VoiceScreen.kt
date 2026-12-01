@@ -206,6 +206,15 @@ fun VoiceScreen(
                             }
                         )
 
+                        // Live noise-vs-speech telemetry pill
+                        val noise = state.voiceNoiseTelemetry
+                        StatusPill(
+                            label = "${noise.classificationLabel} • Filter ${noise.filterLevel}/3" +
+                                if (noise.filteredCount > 0) " (${noise.filteredCount} gefiltert)" else "",
+                            active = noise.isSpeechDetected,
+                            accentColor = AaZarCyanAccent
+                        )
+
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxWidth()
@@ -319,10 +328,12 @@ fun VoiceScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             listOf(
-                                "Öffne Einstellungen",
-                                "Scroll runter",
+                                "Taschenlampe an",
+                                "Timer 2 Minuten",
+                                "Such auf YouTube Lofi",
+                                "Gerätestatus",
+                                "Merk dir dass ich Kaffee mag",
                                 "Zurück",
-                                "Startbildschirm",
                                 "Sende Nachricht an Max"
                             ).forEach { example ->
                                 AssistChip(
@@ -405,11 +416,31 @@ fun VoiceScreen(
                                 style = MaterialTheme.typography.titleLarge,
                                 color = AaZarTextPrimary
                             )
+                            interp.thoughtSummary?.takeIf { it.isNotBlank() }?.let { thought ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = AaZarCharcoal
+                                ) {
+                                    Text(
+                                        text = "Gedankengang: $thought",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AaZarCyanAccent,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            }
                             Text(
                                 text = interp.assistantReply,
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = AaZarTextSecondary
                             )
+                            interp.rememberedFact?.takeIf { it.isNotBlank() }?.let { fact ->
+                                Text(
+                                    text = "Neu gemerkt: $fact",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AaZarCyanAccent
+                                )
+                            }
                             Text(
                                 text = "Geplante Aktion: ${interp.proposedAction.label}",
                                 style = MaterialTheme.typography.labelLarge,

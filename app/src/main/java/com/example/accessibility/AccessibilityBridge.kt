@@ -136,6 +136,12 @@ object AccessibilityBridge {
     fun clickNodeByText(targetText: String): Boolean =
         serviceOrNull()?.clickNodeMatchingText(targetText) ?: false
 
+    fun longPressNodeByText(targetText: String): Boolean =
+        serviceOrNull()?.longPressNodeMatchingText(targetText) ?: false
+
+    fun performLongPressRatio(xRatio: Float, yRatio: Float): Boolean =
+        serviceOrNull()?.performLongPressRatio(xRatio, yRatio) ?: false
+
     fun clickElementById(elementId: Int): Boolean {
         val el = _liveScreenSnapshot.value?.clickableElements?.firstOrNull { it.id == elementId }
             ?: return false

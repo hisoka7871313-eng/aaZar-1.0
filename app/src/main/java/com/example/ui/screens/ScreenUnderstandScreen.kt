@@ -77,7 +77,8 @@ import com.example.ui.theme.AaZarTextSecondary
 @Composable
 fun ScreenUnderstandScreen(
     state: AaZarDashboardState,
-    onRequestScreenCapture: () -> Unit,
+    onRequestContinuousScreenCapture: () -> Unit,
+    onStopContinuousScreenCapture: () -> Unit,
     onPickScreenshotFromGallery: () -> Unit,
     onCaptureUiSummary: () -> Unit,
     onAnalyzeScreen: (String) -> Unit,
@@ -223,16 +224,42 @@ fun ScreenUnderstandScreen(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "1. Dauerhafte Bildschirmaufnahme (Drittanbieter-Apps)",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = AaZarTextPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            StatusPill(
+                                label = if (state.isContinuousCaptureActive) "3.-App-Aufnahme aktiv" else "Inaktiv",
+                                active = state.isContinuousCaptureActive,
+                                accentColor = AaZarSuccess
+                            )
+                        }
+
                         Text(
-                            text = "1. Kontext freiwillig bereitstellen",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = AaZarTextPrimary
+                            text = "Nach einmaliger Android-Freigabe sieht aaZar den Bildschirm dauerhaft auch in fremden Apps im RAM (ohne Dateien zu speichern) – bis du Stopp drückst.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AaZarTextSecondary
                         )
 
                         Button(
-                            onClick = onRequestScreenCapture,
+                            onClick = {
+                                if (state.isContinuousCaptureActive) {
+                                    onStopContinuousScreenCapture()
+                                } else {
+                                    onRequestContinuousScreenCapture()
+                                }
+                            },
                             enabled = state.settings.allowScreenContextAnalysis,
-                            colors = ButtonDefaults.buttonColors(containerColor = AaZarBluePrimary),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (state.isContinuousCaptureActive) AaZarDanger else AaZarBluePrimary
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(50.dp)
@@ -240,7 +267,13 @@ fun ScreenUnderstandScreen(
                         ) {
                             Icon(Icons.Filled.ScreenshotMonitor, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Bildschirm einmalig freigeben")
+                            Text(
+                                if (state.isContinuousCaptureActive) {
+                                    "Dauerhafte Aufnahme stoppen"
+                                } else {
+                                    "Dauerhafte Aufnahme starten (Drittanbieter-Apps)"
+                                }
+                            )
                         }
 
                         Row(

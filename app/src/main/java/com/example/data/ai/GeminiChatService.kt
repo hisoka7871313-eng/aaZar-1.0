@@ -19,7 +19,6 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "GeminiChatService"
 private const val AI_TIMEOUT_MS = 45_000L
@@ -31,7 +30,8 @@ data class ChatTurn(
 
 /**
  * Dedicated Kotlin service for Gemini requests via Firebase AI Logic (no client API key needed).
- * Uses free-tier models (gemini-3.8-flash with automatic fallback to gemini-3.5-flash-lite).
+ * Personalizes every request with long-term memories, tone preferences, live screen snapshots,
+ * multi-step autonomous reasoning, and free-tier automatic model fallback.
  */
 class GeminiChatService {
 
@@ -41,24 +41,65 @@ class GeminiChatService {
     private val _activeModelName = MutableStateFlow(PRIMARY_MODEL)
     val activeModelName: StateFlow<String> = _activeModelName.asStateFlow()
 
-    private val chatModels = ConcurrentHashMap<String, GenerativeModel>()
-    private val commandModels = ConcurrentHashMap<String, GenerativeModel>()
-    private val screenModels = ConcurrentHashMap<String, GenerativeModel>()
-
-    private val systemPrompt = """
-        Du bist aaZar (ausgesprochen „asa“), ein hilfreicher, präziser persönlicher Android-Handyassistent.
-        Antworte standardmäßig auf Deutsch, freundlich, klar und kompakt.
-        Wichtige Sicherheitsregel: Führe niemals sensible Aktionen (Nachrichten senden, Käufe/Zahlungen, Daten löschen, wichtige Systemeinstellungen ändern, Sicherheitsdialoge bestätigen) stillschweigend aus – markiere sie immer als bestätigungspflichtig.
-    """.trimIndent()
+    private val stepSchema = Schema.obj(
+        properties = mapOf(
+            "actionType" to Schema.enumeration(
+                values = listOf(
+                    "OPEN_APP",
+                    "WAIT",
+                    "CLICK_TEXT",
+                    "LONG_PRESS",
+                    "INSERT_TEXT",
+                    "COPY_TO_CLIPBOARD",
+                    "SCROLL_DOWN",
+                    "SCROLL_UP",
+                    "OPEN_WEB_SEARCH",
+                    "TOGGLE_FLASHLIGHT",
+                    "ADJUST_VOLUME",
+                    "MEDIA_CONTROL",
+                    "SET_TIMER",
+                    "SET_ALARM",
+                    "CREATE_CALENDAR_EVENT",
+                    "SAVE_MEMORY",
+                    "HIGHLIGHT_TEXT",
+                    "PROJECT_IMAGE",
+                    "PROJECT_TEXT",
+                    "NAVIGATE_BACK",
+                    "NAVIGATE_HOME"
+                ),
+                description = "Einzelschritt innerhalb eines autonomen Mehrstufen-Plans"
+            ),
+            "target" to Schema.string(
+                description = "Zielwert des Schritts (App-Name, Suchtext, einzufügender Text, Plattform-Query, Fakt etc.)",
+                nullable = true
+            ),
+            "secondaryTarget" to Schema.string(
+                description = "Optionaler Zusatzwert (z. B. Zielkasten bei INSERT_TEXT, Plattform WEB/YOUTUBE/MAPS/SPOTIFY/PLAYSTORE, Kategorie FAKT/VORLIEBE/AUFGABE/KONTEXT)",
+                nullable = true
+            ),
+            "numericValue" to Schema.integer(
+                description = "Optionale Zahl: Wartezeit in ms (WAIT), Sekunden (SET_TIMER), HHMM z.B. 730 für 07:30 (SET_ALARM), Minuten ab jetzt (CREATE_CALENDAR_EVENT)",
+                nullable = true
+            )
+        ),
+        optionalProperties = listOf("target", "secondaryTarget", "numericValue")
+    )
 
     private val commandSchema = Schema.obj(
         properties = mapOf(
-            "assistantReply" to Schema.string(description = "Kompakte, hilfreiche deutsche Antwort für den Nutzer"),
+            "thoughtSummary" to Schema.string(
+                description = "1–2 kurze deutsche Sätze darüber, was der Nutzer umgangssprachlich oder implizit eigentlich meint und warum dieser Plan sinnvoll ist"
+            ),
+            "assistantReply" to Schema.string(
+                description = "Hilfreiche, natürliche, auf den Nutzer zugeschnittene deutsche Antwort"
+            ),
             "actionType" to Schema.enumeration(
                 values = listOf(
                     "ANSWER_ONLY",
+                    "MULTI_STEP_PLAN",
                     "OPEN_APP",
                     "CLICK_TEXT",
+                    "LONG_PRESS",
                     "TAP_COORDINATES",
                     "MOVE_DOT_TO",
                     "HIGHLIGHT_TEXT",
@@ -70,6 +111,17 @@ class GeminiChatService {
                     "HOP_ON_SCREEN",
                     "READ_NOTIFICATIONS",
                     "SHOW_STATISTICS",
+                    "SHOW_DEVICE_HEALTH",
+                    "TOGGLE_FLASHLIGHT",
+                    "ADJUST_VOLUME",
+                    "MEDIA_CONTROL",
+                    "SET_TIMER",
+                    "SET_ALARM",
+                    "CREATE_CALENDAR_EVENT",
+                    "OPEN_WEB_SEARCH",
+                    "COPY_TO_CLIPBOARD",
+                    "PREPARE_DIAL",
+                    "SAVE_MEMORY",
                     "SCROLL_DOWN",
                     "SCROLL_UP",
                     "SWIPE_LEFT",
@@ -81,15 +133,31 @@ class GeminiChatService {
                     "NAVIGATE_RECENTS",
                     "SENSITIVE_ACTION"
                 ),
-                description = "Erkannte Android-Aktion"
+                description = "Erkannte Android-Aktion oder MULTI_STEP_PLAN bei zusammengesetzten Zielen"
             ),
             "target" to Schema.string(
-                description = "App-Name (OPEN_APP), Button/ID (CLICK_TEXT), Zielposition/Element (MOVE_DOT_TO z.B. 'oben rechts' oder '50,80' oder '#3'), Suchtext (HIGHLIGHT_TEXT), Bild-URL/Suchbegriff (PROJECT_IMAGE), Notiztext (PROJECT_TEXT), oder einzufügender Text (INSERT_TEXT)",
+                description = "Hauptziel je nach Aktion: App-Name, Button/#ID, Text zum Einfügen/Markieren/Kopieren, Suchbegriff, Nummer (PREPARE_DIAL), 'ON'/'OFF'/'TOGGLE' (FLASHLIGHT), 'UP'/'DOWN'/'MUTE'/'MAX' (VOLUME), 'PLAY_PAUSE'/'NEXT'/'PREVIOUS' (MEDIA), oder Erinnerungsfakt (SAVE_MEMORY)",
                 nullable = true
             ),
             "secondaryTarget" to Schema.string(
-                description = "Optionaler Zielkasten/-feldname oder #ID für INSERT_TEXT (z.B. 'Suchfeld' oder '#2')",
+                description = "Zusatzparameter: Zielkasten bei INSERT_TEXT, Plattform (WEB/YOUTUBE/MAPS/SPOTIFY/PLAYSTORE) bei OPEN_WEB_SEARCH, Label bei Timer/Wecker, oder Speicher-Kategorie",
                 nullable = true
+            ),
+            "numericValue" to Schema.integer(
+                description = "Optionale Ganzzahl: Sekunden für SET_TIMER, HHMM (z.B. 730 = 07:30) für SET_ALARM, Minuten ab jetzt für CREATE_CALENDAR_EVENT",
+                nullable = true
+            ),
+            "rememberedFact" to Schema.string(
+                description = "Wenn der Nutzer nebenbei eine dauerhaft wichtige Info über sich, Vorlieben, Kontakte, Namen oder Aufgaben verrät: kurzer merksamer Satz. Sonst null.",
+                nullable = true
+            ),
+            "rememberedCategory" to Schema.enumeration(
+                values = listOf("NONE", "FAKT", "VORLIEBE", "AUFGABE", "KONTEXT"),
+                description = "Kategorie für rememberedFact oder NONE"
+            ),
+            "steps" to Schema.array(
+                items = stepSchema,
+                description = "Geordnete Liste von Teilschritten, falls actionType = MULTI_STEP_PLAN (z. B. OPEN_APP -> WAIT -> INSERT_TEXT)"
             ),
             "isSensitive" to Schema.boolean(
                 description = "True bei Nachrichten absenden, Käufen, Löschen, Passwörtern, kritischen Einstellungen oder Sicherheitsdialogen"
@@ -110,7 +178,14 @@ class GeminiChatService {
                 nullable = true
             )
         ),
-        optionalProperties = listOf("target", "secondaryTarget", "sensitivityReason")
+        optionalProperties = listOf(
+            "target",
+            "secondaryTarget",
+            "numericValue",
+            "rememberedFact",
+            "steps",
+            "sensitivityReason"
+        )
     )
 
     private val screenSchema = Schema.obj(
@@ -156,63 +231,101 @@ class GeminiChatService {
         _activeModelName.value = valid
     }
 
-    private fun getChatModel(modelName: String): GenerativeModel {
-        return chatModels.getOrPut(modelName) {
-            Firebase.ai.generativeModel(
-                modelName = modelName,
-                systemInstruction = content { text(systemPrompt) }
-            )
+    private fun buildBaseSystemPrompt(userContext: AiUserContext): String = buildString {
+        appendLine("Du bist aaZar (ausgesprochen „asa“), ein hochintelligenter, vorausschauender, persönlicher Android-Handyassistent.")
+        appendLine("Sprachstil: ${userContext.assistantTone.promptGuidance}")
+        if (userContext.userDisplayName.isNotBlank()) {
+            appendLine("Name des Nutzers: ${userContext.userDisplayName}.")
         }
+        if (userContext.customInstructions.isNotBlank()) {
+            appendLine("Persönliche Sonderwünsche des Nutzers: ${userContext.customInstructions}")
+        }
+        if (userContext.memories.isNotEmpty()) {
+            appendLine("\nLANGZEIT-GEDÄCHTNIS (das weißt du dauerhaft über den Nutzer):")
+            userContext.memories.take(25).forEach { mem ->
+                val pinMark = if (mem.pinned) "[WICHTIG] " else ""
+                appendLine("- $pinMark(${mem.resolvedCategory.germanTitle}) ${mem.content}")
+            }
+        }
+        if (!userContext.deviceHealthSummary.isNullOrBlank()) {
+            appendLine("\nAKTUELLER GERÄTEZUSTAND: ${userContext.deviceHealthSummary}")
+        }
+        if (!userContext.installedAppsHint.isNullOrBlank()) {
+            appendLine("BEKANNTE APPS AUF DEM GERÄT: ${userContext.installedAppsHint}")
+        }
+        if (!userContext.activeNotificationsHint.isNullOrBlank()) {
+            appendLine("AKTUELLE BENACHRICHTIGUNGEN: ${userContext.activeNotificationsHint}")
+        }
+        if (!userContext.activeScreenSummary.isNullOrBlank()) {
+            appendLine("\nLIVE-BILDSCHIRMKONTEXT:\n${userContext.activeScreenSummary.take(2200)}")
+        }
+        appendLine(
+            "\nWICHTIGE SICHERHEITSREGEL: Führe niemals sensible Aktionen (Nachrichten endgültig absenden, " +
+                "Käufe/Zahlungen, Daten löschen, kritische Systemeinstellungen wie Flugmodus/WLAN ändern, " +
+                "Sicherheitsdialoge bestätigen) stillschweigend aus – markiere sie immer als bestätigungspflichtig."
+        )
+    }.trim()
+
+    private fun createChatModel(modelName: String, userContext: AiUserContext): GenerativeModel {
+        val chatInstruction = buildBaseSystemPrompt(userContext) + "\n\n" +
+            "Verstehe Umgangssprache, Slang, Abkürzungen und auch leicht fehlerhafte Spracherkennung (z. B. Dialekt oder kleine Versprecher) sinngemäß.\n" +
+            "Denke mit, erkenne implizite Absichten und gib konkrete, nützliche Antworten auf Deutsch.\n" +
+            "Wenn dir ein Bildschirmbild mitgesendet wird, beziehe es direkt mit ein.\n" +
+            "Wenn der Nutzer im Gespräch einen wichtigen neuen Fakt, eine Vorliebe oder eine Aufgabe über sich nennt, " +
+            "hänge ganz am Ende deiner Antwort optional genau ein Tag an: [MERKE:FAKT|VORLIEBE|AUFGABE|KONTEXT:Kurzer Satz]."
+        return Firebase.ai.generativeModel(
+            modelName = modelName,
+            systemInstruction = content { text(chatInstruction) }
+        )
     }
 
-    private fun getCommandModel(modelName: String): GenerativeModel {
-        return commandModels.getOrPut(modelName) {
-            Firebase.ai.generativeModel(
-                modelName = modelName,
-                generationConfig = generationConfig {
-                    responseMimeType = "application/json"
-                    responseSchema = commandSchema
-                },
-                systemInstruction = content {
-                    text(
-                        "$systemPrompt\nOrdne Nutzerbefehle genau einem actionType zu:\n" +
-                            "- OPEN_APP: Wenn der Nutzer eine App öffnen will (target = App-Name).\n" +
-                            "- CLICK_TEXT: Wenn der Nutzer auf einen Button/Element drücken will (target = Button-Text oder #ID).\n" +
-                            "- TAP_COORDINATES: Wenn ein Button nur eine Position hat (target = 'xPct,yPct', z. B. '85,90').\n" +
-                            "- MOVE_DOT_TO: Wenn der schwebende Punkt direkt zu einer Position auf dem Bildschirm (z. B. 'oben rechts', 'mitte', 'unten links', '30,75') oder einem Element (#ID / Name) gehen soll, OHNE zu springen.\n" +
-                            "- HIGHLIGHT_TEXT: Wenn der Nutzer etwas auf dem Bildschirm farbig markieren/hervorheben will (target = Suchtext, #ID oder 'Suchfeld').\n" +
-                            "- INSERT_TEXT: Wenn der Nutzer Text in ein Eingabefeld / einen Kasten einfügen oder schreiben will (target = einzufügender Text, secondaryTarget = optionaler Feldname oder #ID).\n" +
-                            "- PROJECT_IMAGE: Wenn der Nutzer ein Bild aus dem Internet auf den Bildschirm projizieren/anzeigen will (target = klarer Bild-Suchbegriff wie 'Katze' oder direkte HTTPS-URL).\n" +
-                            "- PROJECT_TEXT: Wenn der Nutzer eine Text-Notiz/Info dauerhaft auf den Bildschirm projizieren will (target = anzuzeigender Text).\n" +
-                            "- CLEAR_PROJECTION: Wenn das projizierte Bild/Fenster wieder ausgeblendet werden soll.\n" +
-                            "- READ_SCREEN_TEXT: Wenn der Nutzer den gesamten Text auf dem Bildschirm auslesen/vorlesen lassen will.\n" +
-                            "- HOP_ON_SCREEN: NUR wenn der Nutzer ausdrücklich sagt, dass der Punkt herumspringen/hüpfen soll.\n" +
-                            "- READ_NOTIFICATIONS: Wenn der Nutzer Benachrichtigungen checken will.\n" +
-                            "- SHOW_STATISTICS: Wenn der Nutzer App-/Nutzungsstatistiken sehen will.\n" +
-                            "- SCROLL_DOWN / SCROLL_UP: Zum Scrollen oder Durchblättern.\n" +
-                            "- Bei allgemeinen Fragen wähle ANSWER_ONLY."
-                    )
-                }
-            )
-        }
+    private fun createCommandModel(modelName: String, userContext: AiUserContext): GenerativeModel {
+        val commandInstruction = buildBaseSystemPrompt(userContext) + "\n\n" +
+            "DENKPROZESS & SPRACHVERSTÄNDNIS:\n" +
+            "1. Analysiere in thoughtSummary (1–2 knappe Sätze), was der Nutzer mit Umgangssprache, unvollständigen Sätzen oder möglicher STT-Unschärfe wirklich will (z. B. 'mach mal hell hier' -> Taschenlampe anschalten; 'spieglein' oder 'akku check' -> Gerätestatus; 'yo mach wecker für halb 8' -> Wecker 07:30).\n" +
+            "2. Wenn ein Ziel mehrere logische Schritte braucht (z. B. 'Öffne YouTube und such nach Lofi', 'Öffne Notizen und schreib Einkaufsliste rein', 'Merk dir X und öffne Y'), nutze actionType = MULTI_STEP_PLAN mit passenden steps (füge nach OPEN_APP einen WAIT-Schritt mit numericValue=900 ein!).\n" +
+            "3. Erkenne neue persönliche Fakten/Vorlieben automatisch und trage sie in rememberedFact + rememberedCategory ein.\n" +
+            "4. Verfügbare Einzel-Aktionen:\n" +
+            "- OPEN_APP: App starten (target = App-Name).\n" +
+            "- CLICK_TEXT / LONG_PRESS: Auf Button/Element tippen oder lange drücken (target = Text oder #ID).\n" +
+            "- TAP_COORDINATES / MOVE_DOT_TO: Koordinate ('xPct,yPct') oder Zone ('oben rechts', '#ID').\n" +
+            "- HIGHLIGHT_TEXT / INSERT_TEXT: Markieren oder in Kasten einfügen (secondaryTarget = Feldname/#ID).\n" +
+            "- PROJECT_IMAGE / PROJECT_TEXT / CLEAR_PROJECTION: Auf Bildschirm projizieren oder ausblenden.\n" +
+            "- READ_SCREEN_TEXT / READ_NOTIFICATIONS / SHOW_STATISTICS / SHOW_DEVICE_HEALTH: Auslesen/Prüfen.\n" +
+            "- TOGGLE_FLASHLIGHT: target = 'ON', 'OFF' oder 'TOGGLE'.\n" +
+            "- ADJUST_VOLUME: target = 'UP', 'DOWN', 'MUTE', 'UNMUTE' oder 'MAX'.\n" +
+            "- MEDIA_CONTROL: target = 'PLAY_PAUSE', 'NEXT', 'PREVIOUS' oder 'STOP'.\n" +
+            "- SET_TIMER: numericValue = Dauer in Sekunden, secondaryTarget = Label.\n" +
+            "- SET_ALARM: numericValue = HHMM (z.B. 730 für 07:30, 1415 für 14:15), secondaryTarget = Label.\n" +
+            "- CREATE_CALENDAR_EVENT: target = Titel, numericValue = Minuten ab jetzt.\n" +
+            "- OPEN_WEB_SEARCH: target = Suchbegriff oder URL, secondaryTarget = 'WEB' | 'YOUTUBE' | 'MAPS' | 'SPOTIFY' | 'PLAYSTORE'.\n" +
+            "- COPY_TO_CLIPBOARD: target = zu kopierender Text.\n" +
+            "- PREPARE_DIAL: target = Telefonnummer (öffnet nur Wählfeld, ruft nicht ungefragt an).\n" +
+            "- SAVE_MEMORY: target = zu merkender Fakt, secondaryTarget = 'FAKT'|'VORLIEBE'|'AUFGABE'|'KONTEXT'.\n" +
+            "- SCROLL_DOWN / SCROLL_UP / SWIPE_* / NAVIGATE_* / HOP_ON_SCREEN / ANSWER_ONLY."
+        return Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = commandSchema
+            },
+            systemInstruction = content { text(commandInstruction) }
+        )
     }
 
-    private fun getScreenModel(modelName: String): GenerativeModel {
-        return screenModels.getOrPut(modelName) {
-            Firebase.ai.generativeModel(
-                modelName = modelName,
-                generationConfig = generationConfig {
-                    responseMimeType = "application/json"
-                    responseSchema = screenSchema
-                },
-                systemInstruction = content {
-                    text(
-                        "$systemPrompt\nAnalysiere nur den freiwillig geteilten Bildschirmkontext. " +
-                            "Schlage konkrete nächste Bedienschritte vor und markiere wichtige oder riskante Aktionen mit isSensitive=true."
-                    )
-                }
-            )
-        }
+    private fun createScreenModel(modelName: String, userContext: AiUserContext): GenerativeModel {
+        val screenInstruction = buildBaseSystemPrompt(userContext) + "\n\n" +
+            "Analysiere den freigegebenen Bildschirmkontext (Screenshot + UI-Elemente). " +
+            "Berücksichtige dabei auch die Erinnerungen des Nutzers und beantworte seine Frage präzise. " +
+            "Schlage bis zu 4 konkrete nächste Bedienschritte vor und markiere riskante Aktionen mit isSensitive=true."
+        return Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = screenSchema
+            },
+            systemInstruction = content { text(screenInstruction) }
+        )
     }
 
     private fun orderedCandidates(): List<String> {
@@ -223,12 +336,21 @@ class GeminiChatService {
 
     fun streamChat(
         history: List<ChatTurn>,
-        userMessage: String
+        userMessage: String,
+        userContext: AiUserContext = AiUserContext()
     ): Flow<String> = flow {
-        val sdkHistory: List<Content> = history.takeLast(12).map { turn ->
+        val effectiveHistory = if (history.isNotEmpty()) history else userContext.recentChatHistory
+        val sdkHistory: List<Content> = effectiveHistory.takeLast(18).map { turn ->
             content(role = if (turn.isUser) "user" else "model") {
                 text(turn.text)
             }
+        }
+        val scaledBitmap = userContext.liveScreenBitmap?.let { downscaleForInlineUpload(it) }
+        val userContent = content(role = "user") {
+            if (scaledBitmap != null) {
+                image(scaledBitmap)
+            }
+            text(userMessage)
         }
         val candidates = orderedCandidates()
         var lastException: Exception? = null
@@ -237,9 +359,9 @@ class GeminiChatService {
             val accumulated = StringBuilder()
             try {
                 _activeModelName.value = modelName
-                val chat = getChatModel(modelName).startChat(history = sdkHistory)
+                val chat = createChatModel(modelName, userContext).startChat(history = sdkHistory)
                 withTimeout(AI_TIMEOUT_MS) {
-                    chat.sendMessageStream(userMessage).collect { chunk ->
+                    chat.sendMessageStream(userContent).collect { chunk ->
                         val piece = chunk.text.orEmpty()
                         if (piece.isNotEmpty()) {
                             accumulated.append(piece)
@@ -275,37 +397,106 @@ class GeminiChatService {
 
     suspend fun interpretCommand(
         commandText: String,
-        activeScreenSummary: String?
+        activeScreenSummary: String? = null,
+        userContext: AiUserContext = AiUserContext(activeScreenSummary = activeScreenSummary)
     ): AiInterpretationResult {
+        val mergedContext = if (userContext.activeScreenSummary.isNullOrBlank() && !activeScreenSummary.isNullOrBlank()) {
+            userContext.copy(activeScreenSummary = activeScreenSummary)
+        } else {
+            userContext
+        }
+
+        val scaledBitmap = mergedContext.liveScreenBitmap?.let { downscaleForInlineUpload(it) }
         val prompt = buildString {
-            append("Nutzerbefehl: \"$commandText\"")
-            if (!activeScreenSummary.isNullOrBlank()) {
-                append("\nSichtbare UI-Elemente auf dem Bildschirm:\n$activeScreenSummary")
+            if (mergedContext.recentChatHistory.isNotEmpty()) {
+                appendLine("LETZTE GESPRÄCHSZÜGE (für Kontextbezüge wie 'mach das weiter', 'nochmal', 'darauf klicken'):")
+                mergedContext.recentChatHistory.takeLast(6).forEach { turn ->
+                    val roleLabel = if (turn.isUser) "Nutzer" else "aaZar"
+                    appendLine("$roleLabel: ${turn.text.take(260)}")
+                }
+                appendLine()
             }
+            append("Aktueller Nutzerbefehl: \"$commandText\"")
         }
 
         val (usedModel, rawJson) = executeWithModelFallback { modelName ->
-            getCommandModel(modelName).generateContent(prompt).text
-                ?: throw IllegalStateException("Gemini hat keine Antwort zurückgegeben.")
+            createCommandModel(modelName, mergedContext).generateContent(
+                content {
+                    if (scaledBitmap != null) {
+                        image(scaledBitmap)
+                    }
+                    text(prompt)
+                }
+            ).text ?: throw IllegalStateException("Gemini hat keine Antwort zurückgegeben.")
         }
 
         val json = JSONObject(rawJson)
+        val thoughtSummary = json.optString("thoughtSummary").takeIf { it.isNotBlank() && it != "null" }
         val reply = json.optString("assistantReply").ifBlank { "Befehl verarbeitet." }
         val actionType = json.optString("actionType", "ANSWER_ONLY")
         val target = json.optString("target").takeIf { it.isNotBlank() && it != "null" }
         val secondaryTarget = json.optString("secondaryTarget").takeIf { it.isNotBlank() && it != "null" }
+        val numericValue = if (json.has("numericValue") && !json.isNull("numericValue")) {
+            json.optInt("numericValue")
+        } else null
+        val rememberedFact = json.optString("rememberedFact").takeIf { it.isNotBlank() && it != "null" }
+        val rememberedCategory = json.optString("rememberedCategory", "NONE")
+            .takeIf { it.isNotBlank() && it != "NONE" && it != "null" }
         val isSensitiveFromModel = json.optBoolean("isSensitive", false)
         val sensitiveCategoryRaw = json.optString("sensitiveCategory", "NONE")
         val sensitivityReason = json.optString("sensitivityReason").takeIf { it.isNotBlank() && it != "null" }
 
-        val proposedAction = mapCommandAction(
-            actionType = actionType,
-            target = target,
-            secondaryTarget = secondaryTarget,
-            commandText = commandText,
-            sensitiveCategoryRaw = sensitiveCategoryRaw,
-            reply = reply
-        )
+        val proposedAction = if (actionType == "MULTI_STEP_PLAN") {
+            val stepsArray = json.optJSONArray("steps")
+            val parsedSteps = buildList {
+                if (stepsArray != null) {
+                    for (i in 0 until stepsArray.length()) {
+                        val sObj = stepsArray.optJSONObject(i) ?: continue
+                        val sType = sObj.optString("actionType", "ANSWER_ONLY")
+                        val sTarget = sObj.optString("target").takeIf { it.isNotBlank() && it != "null" }
+                        val sSecondary = sObj.optString("secondaryTarget").takeIf { it.isNotBlank() && it != "null" }
+                        val sNum = if (sObj.has("numericValue") && !sObj.isNull("numericValue")) {
+                            sObj.optInt("numericValue")
+                        } else null
+                        if (sType == "WAIT") {
+                            add(AssistantAction.WaitMillis((sNum ?: 800).toLong().coerceIn(200L, 4000L)))
+                        } else {
+                            add(
+                                mapCommandAction(
+                                    actionType = sType,
+                                    target = sTarget,
+                                    secondaryTarget = sSecondary,
+                                    numericValue = sNum,
+                                    commandText = sTarget ?: commandText,
+                                    sensitiveCategoryRaw = "NONE",
+                                    reply = reply
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            if (parsedSteps.size >= 2) {
+                AssistantAction.MultiStepPlan(
+                    planTitle = thoughtSummary?.take(48) ?: commandText.take(40),
+                    steps = parsedSteps.take(6)
+                )
+            } else if (parsedSteps.size == 1) {
+                parsedSteps.first()
+            } else {
+                AssistantAction.AnswerOnly(reply)
+            }
+        } else {
+            mapCommandAction(
+                actionType = actionType,
+                target = target,
+                secondaryTarget = secondaryTarget,
+                numericValue = numericValue,
+                commandText = commandText,
+                sensitiveCategoryRaw = sensitiveCategoryRaw,
+                reply = reply
+            )
+        }
 
         val enforcedSensitive = isSensitiveFromModel ||
             proposedAction is AssistantAction.SensitiveActionDraft ||
@@ -321,6 +512,9 @@ class GeminiChatService {
             } else {
                 null
             },
+            thoughtSummary = thoughtSummary,
+            rememberedFact = rememberedFact,
+            rememberedCategory = rememberedCategory,
             isPlaceholder = false,
             firebaseNotice = "Verbunden mit Gemini ($usedModel) über Firebase AI Logic & App Check."
         )
@@ -329,7 +523,8 @@ class GeminiChatService {
     suspend fun analyzeScreenContext(
         screenshotBitmap: Bitmap?,
         uiTreeSummary: String?,
-        userQuestion: String?
+        userQuestion: String?,
+        userContext: AiUserContext = AiUserContext()
     ): ScreenAnalysisResult {
         if (screenshotBitmap == null && uiTreeSummary.isNullOrBlank()) {
             throw IllegalArgumentException("Bitte gib zuerst einen Bildschirm oder UI-Texte frei.")
@@ -347,7 +542,7 @@ class GeminiChatService {
         }
 
         val (usedModel, rawJson) = executeWithModelFallback { modelName ->
-            getScreenModel(modelName).generateContent(
+            createScreenModel(modelName, userContext).generateContent(
                 content {
                     if (scaledBitmap != null) {
                         image(scaledBitmap)
@@ -463,6 +658,7 @@ class GeminiChatService {
         actionType: String,
         target: String?,
         secondaryTarget: String?,
+        numericValue: Int?,
         commandText: String,
         sensitiveCategoryRaw: String,
         reply: String
@@ -473,6 +669,7 @@ class GeminiChatService {
         return when (actionType) {
             "OPEN_APP" -> AssistantAction.OpenApp(target ?: commandText)
             "CLICK_TEXT" -> AssistantAction.ClickNodeByText(target ?: commandText)
+            "LONG_PRESS" -> AssistantAction.LongPressTarget(target ?: commandText)
             "TAP_COORDINATES" -> {
                 val coords = parseCoordinateTarget(target)
                 AssistantAction.TapCoordinates(coords.first, coords.second)
@@ -504,6 +701,54 @@ class GeminiChatService {
             "HOP_ON_SCREEN" -> AssistantAction.HopOnScreen(hops = 6)
             "READ_NOTIFICATIONS" -> AssistantAction.ReadNotifications
             "SHOW_STATISTICS" -> AssistantAction.ShowStatistics
+            "SHOW_DEVICE_HEALTH" -> AssistantAction.ShowDeviceHealth
+            "TOGGLE_FLASHLIGHT" -> {
+                val enable = when (target?.trim()?.uppercase(Locale.ROOT)) {
+                    "ON", "AN", "TRUE", "EIN" -> true
+                    "OFF", "AUS", "FALSE" -> false
+                    else -> null
+                }
+                AssistantAction.ToggleFlashlight(enable = enable)
+            }
+            "ADJUST_VOLUME" -> AssistantAction.AdjustVolume(
+                mode = target?.trim()?.uppercase(Locale.ROOT) ?: "UP"
+            )
+            "MEDIA_CONTROL" -> AssistantAction.MediaControl(
+                command = target?.trim()?.uppercase(Locale.ROOT) ?: "PLAY_PAUSE"
+            )
+            "SET_TIMER" -> AssistantAction.SetTimer(
+                durationSeconds = (numericValue ?: 60).coerceIn(1, 86400),
+                timerLabel = secondaryTarget ?: target
+            )
+            "SET_ALARM" -> {
+                val hhmm = numericValue ?: 700
+                val h = (hhmm / 100).coerceIn(0, 23)
+                val m = (hhmm % 100).coerceIn(0, 59)
+                AssistantAction.SetAlarm(
+                    hour = h,
+                    minute = m,
+                    alarmLabel = secondaryTarget ?: target
+                )
+            }
+            "CREATE_CALENDAR_EVENT" -> AssistantAction.CreateCalendarEvent(
+                title = target ?: commandText,
+                minutesFromNow = numericValue
+            )
+            "OPEN_WEB_SEARCH" -> AssistantAction.OpenWebSearch(
+                queryOrUrl = target ?: commandText,
+                platform = secondaryTarget?.uppercase(Locale.ROOT) ?: "WEB"
+            )
+            "COPY_TO_CLIPBOARD" -> AssistantAction.CopyToClipboard(
+                text = target ?: reply
+            )
+            "PREPARE_DIAL" -> AssistantAction.PrepareDial(
+                phoneNumber = target ?: commandText
+            )
+            "SAVE_MEMORY" -> AssistantAction.SaveMemory(
+                content = target ?: commandText,
+                category = secondaryTarget?.uppercase(Locale.ROOT) ?: "FAKT"
+            )
+            "WAIT" -> AssistantAction.WaitMillis((numericValue ?: 800).toLong().coerceIn(200L, 4000L))
             "SCROLL_DOWN" -> AssistantAction.Scroll(forward = true, steps = if (multiScroll) 3 else 1)
             "SCROLL_UP" -> AssistantAction.Scroll(forward = false, steps = if (multiScroll) 3 else 1)
             "SWIPE_LEFT" -> AssistantAction.Swipe(SwipeDirection.LEFT)
@@ -554,6 +799,19 @@ class GeminiChatService {
         ) {
             return false
         }
+        if (proposed is AssistantAction.ToggleFlashlight ||
+            proposed is AssistantAction.AdjustVolume ||
+            proposed is AssistantAction.MediaControl ||
+            proposed is AssistantAction.SetTimer ||
+            proposed is AssistantAction.SetAlarm ||
+            proposed is AssistantAction.CreateCalendarEvent ||
+            proposed is AssistantAction.OpenWebSearch ||
+            proposed is AssistantAction.CopyToClipboard ||
+            proposed is AssistantAction.ShowDeviceHealth ||
+            proposed is AssistantAction.SaveMemory
+        ) {
+            return false
+        }
         return listOf(
             "sende", "schick", "nachricht", "whatsapp", "sms",
             "kauf", "bestell", "bezahl", "lösch", "deinstallier",
@@ -577,5 +835,18 @@ class GeminiChatService {
         const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
         const val MODEL_NAME = PRIMARY_MODEL
         val SUPPORTED_FREE_MODELS = listOf(PRIMARY_MODEL, FALLBACK_MODEL)
+
+        private val MEMORY_TAG_REGEX = Regex("\\[MERKE:(FAKT|VORLIEBE|AUFGABE|KONTEXT):([^\\]]+)]\\s*$")
+
+        /**
+         * Strips an optional trailing [MERKE:CATEGORY:Fact] tag from streamed chat text.
+         */
+        fun extractMemoryTag(rawText: String): Pair<String, Pair<String, String>?> {
+            val match = MEMORY_TAG_REGEX.find(rawText.trimEnd()) ?: return rawText to null
+            val category = match.groupValues[1]
+            val fact = match.groupValues[2].trim()
+            val cleaned = rawText.substring(0, match.range.first).trimEnd()
+            return if (fact.isNotBlank()) cleaned to (category to fact) else cleaned to null
+        }
     }
 }

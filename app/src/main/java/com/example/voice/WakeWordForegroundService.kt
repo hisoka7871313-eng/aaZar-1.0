@@ -38,6 +38,13 @@ object WakeWordBridge {
     private val _wakeOnlyTriggered = MutableStateFlow(false)
     val wakeOnlyTriggered: StateFlow<Boolean> = _wakeOnlyTriggered.asStateFlow()
 
+    private val _noiseFilterLevel = MutableStateFlow(2)
+    val noiseFilterLevel: StateFlow<Int> = _noiseFilterLevel.asStateFlow()
+
+    fun setNoiseFilterLevel(level: Int) {
+        _noiseFilterLevel.value = level.coerceIn(1, 3)
+    }
+
     fun setRunning(running: Boolean) {
         _isRunning.value = running
     }
@@ -64,15 +71,15 @@ object WakeWordBridge {
 }
 
 /**
- * Visible foreground microphone service for opt-in "aaZar" wake-word listening.
- * Android restricts privileged AlwaysOnHotwordDetector to system assistants, so third-party apps
- * must run a transparent microphone foreground service with a persistent notification.
+ * Visible foreground microphone service for opt-in "aaZar" wake-word listening
+ * with adaptive background noise vs. speech filtering.
  */
 class WakeWordForegroundService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var isActive = false
+    private val noiseFilter = AudioNoiseSpeechFilter(initialLevel = WakeWordBridge.noiseFilterLevel.value)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -129,6 +136,9 @@ class WakeWordForegroundService : Service() {
             return
         }
 
+        noiseFilter.setFilterLevel(WakeWordBridge.noiseFilterLevel.value)
+        noiseFilter.resetSession()
+
         recognizer?.let {
             runCatching { it.cancel() }
             runCatching { it.destroy() }
@@ -139,7 +149,9 @@ class WakeWordForegroundService : Service() {
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onRmsChanged(rmsdB: Float) {
+                noiseFilter.onRmsSample(rmsdB)
+            }
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {}
 
@@ -150,10 +162,17 @@ class WakeWordForegroundService : Service() {
 
             override fun onResults(results: Bundle?) {
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                 val text = matches.firstOrNull()?.trim().orEmpty()
                 var nextDelayMs = 450L
 
                 if (text.isNotBlank()) {
+                    if (!noiseFilter.acceptFinalUtterance(text, confidences)) {
+                        WakeWordBridge.updateSnippet("[Störgeräusch ignoriert]")
+                        scheduleNextListenCycle(nextDelayMs)
+                        return
+                    }
+
                     WakeWordBridge.updateSnippet(text)
                     val lower = text.lowercase(Locale.GERMAN)
                     if (lower.contains("aazar") || lower.contains("asa") || lower.contains("azar")) {
@@ -170,7 +189,6 @@ class WakeWordForegroundService : Service() {
                         } else {
                             WakeWordBridge.triggerWakeOnly()
                             openAssistantVoice(startMicImmediately = true)
-                            // Yield recognizer briefly so VoiceController can capture the user's command
                             nextDelayMs = 5500L
                         }
                     }

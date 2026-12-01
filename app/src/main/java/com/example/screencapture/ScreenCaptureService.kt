@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -19,14 +20,17 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
+import com.example.MainActivity
 import com.example.R
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 object ScreenCaptureBridge {
     private val _capturedBitmap = MutableStateFlow<Bitmap?>(null)
@@ -35,10 +39,21 @@ object ScreenCaptureBridge {
     private val _captureStatus = MutableStateFlow<String?>(null)
     val captureStatus: StateFlow<String?> = _captureStatus.asStateFlow()
 
-    fun deliverBitmap(bitmap: Bitmap) {
-        // Replace any previous in-memory bitmap; nothing is written to disk
+    private val _isContinuousActive = MutableStateFlow(false)
+    val isContinuousActive: StateFlow<Boolean> = _isContinuousActive.asStateFlow()
+
+    fun setContinuousActive(active: Boolean) {
+        _isContinuousActive.value = active
+    }
+
+    fun deliverBitmap(bitmap: Bitmap, continuous: Boolean = false) {
+        // Replace previous in-memory bitmap cleanly; nothing is ever saved to disk
         _capturedBitmap.value = bitmap
-        _captureStatus.value = "Einmalige Bildschirmfreigabe erfasst (${bitmap.width}×${bitmap.height})"
+        _captureStatus.value = if (continuous) {
+            "Live-Bildschirm in Drittanbieter-Apps aktiv (${bitmap.width}×${bitmap.height})"
+        } else {
+            "Einmalige Bildschirmfreigabe erfasst (${bitmap.width}×${bitmap.height})"
+        }
     }
 
     fun reportError(message: String) {
@@ -52,9 +67,9 @@ object ScreenCaptureBridge {
 }
 
 /**
- * One-shot voluntary screen capture service.
- * Only starts after explicit user approval of Android's MediaProjection dialog,
- * captures a single frame into memory, and immediately stops projection and service.
+ * Foreground MediaProjection service supporting both:
+ * 1) Continuous third-party app screen capture (after 1x Android consent, until user taps Stop)
+ * 2) Single-frame voluntary snapshot capture
  */
 class ScreenCaptureService : Service() {
 
@@ -62,7 +77,9 @@ class ScreenCaptureService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val captured = AtomicBoolean(false)
+    private val singleFrameCaptured = AtomicBoolean(false)
+    private val lastFrameDeliveredAtMs = AtomicLong(0L)
+    private var continuousMode = true
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -92,6 +109,7 @@ class ScreenCaptureService : Service() {
             @Suppress("DEPRECATION")
             intent?.getParcelableExtra(EXTRA_RESULT_DATA)
         }
+        continuousMode = intent?.getBooleanExtra(EXTRA_CONTINUOUS_MODE, true) ?: true
 
         if (resultCode != Activity.RESULT_OK || resultData == null) {
             ScreenCaptureBridge.reportError("Bildschirmfreigabe wurde nicht genehmigt.")
@@ -99,11 +117,15 @@ class ScreenCaptureService : Service() {
             return START_NOT_STICKY
         }
 
-        startSingleFrameCapture(resultCode, resultData)
-        return START_NOT_STICKY
+        startProjectionCapture(resultCode, resultData)
+        return if (continuousMode) START_REDELIVER_INTENT else START_NOT_STICKY
     }
 
-    private fun startSingleFrameCapture(resultCode: Int, data: Intent) {
+    private fun startProjectionCapture(resultCode: Int, data: Intent) {
+        releaseProjectionResources()
+        singleFrameCaptured.set(false)
+        lastFrameDeliveredAtMs.set(0L)
+
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = mpm.getMediaProjection(resultCode, data)
         if (projection == null) {
@@ -112,15 +134,15 @@ class ScreenCaptureService : Service() {
             return
         }
         mediaProjection = projection
+        ScreenCaptureBridge.setContinuousActive(continuousMode)
 
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
-                cleanupAndStop()
+                mainHandler.post { cleanupAndStop() }
             }
         }, mainHandler)
 
         val (width, height, densityDpi) = displayMetrics()
-        // Downscale to <= 720p-ish width for memory safety and fast multimodal handling
         val scale = if (width > 720) 720f / width.toFloat() else 1f
         val targetWidth = (width * scale).toInt().coerceAtLeast(360)
         val targetHeight = (height * scale).toInt().coerceAtLeast(640)
@@ -129,39 +151,49 @@ class ScreenCaptureService : Service() {
         imageReader = reader
 
         reader.setOnImageAvailableListener({ r ->
-            if (!captured.compareAndSet(false, true)) return@setOnImageAvailableListener
-            val image = r.acquireLatestImage()
-            if (image != null) {
-                try {
-                    val plane = image.planes[0]
-                    val buffer = plane.buffer
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * targetWidth
-                    val rawBitmap = Bitmap.createBitmap(
-                        targetWidth + rowPadding / pixelStride,
-                        targetHeight,
-                        Bitmap.Config.ARGB_8888
-                    )
-                    rawBitmap.copyPixelsFromBuffer(buffer)
-                    val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, targetWidth, targetHeight)
-                    if (cropped != rawBitmap) {
-                        rawBitmap.recycle()
+            val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+            try {
+                if (!continuousMode) {
+                    if (!singleFrameCaptured.compareAndSet(false, true)) return@setOnImageAvailableListener
+                } else {
+                    val now = SystemClock.elapsedRealtime()
+                    val prev = lastFrameDeliveredAtMs.get()
+                    // Throttle live RAM updates to ~1 frame/sec to stay battery- & memory-friendly across 3rd-party apps
+                    if (prev > 0L && now - prev < CONTINUOUS_FRAME_INTERVAL_MS) {
+                        return@setOnImageAvailableListener
                     }
-                    ScreenCaptureBridge.deliverBitmap(cropped)
-                } catch (e: Exception) {
-                    ScreenCaptureBridge.reportError("Fehler bei der Bildschirmerfassung: ${e.localizedMessage}")
-                } finally {
-                    image.close()
+                    lastFrameDeliveredAtMs.set(now)
+                }
+
+                val plane = image.planes[0]
+                val buffer = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val rowPadding = rowStride - pixelStride * targetWidth
+                val rawBitmap = Bitmap.createBitmap(
+                    targetWidth + rowPadding / pixelStride,
+                    targetHeight,
+                    Bitmap.Config.ARGB_8888
+                )
+                rawBitmap.copyPixelsFromBuffer(buffer)
+                val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, targetWidth, targetHeight)
+                if (cropped != rawBitmap) {
+                    rawBitmap.recycle()
+                }
+                ScreenCaptureBridge.deliverBitmap(cropped, continuous = continuousMode)
+
+                if (!continuousMode) {
                     mainHandler.post { cleanupAndStop() }
                 }
-            } else {
-                captured.set(false)
+            } catch (e: Exception) {
+                ScreenCaptureBridge.reportError("Fehler bei der Bildschirmerfassung: ${e.localizedMessage}")
+            } finally {
+                image.close()
             }
         }, mainHandler)
 
         virtualDisplay = projection.createVirtualDisplay(
-            "aaZarSingleFrameCapture",
+            if (continuousMode) "aaZarContinuousCapture" else "aaZarSingleFrameCapture",
             targetWidth,
             targetHeight,
             densityDpi,
@@ -171,13 +203,14 @@ class ScreenCaptureService : Service() {
             mainHandler
         )
 
-        // Safety timeout so service never stays alive longer than 4 seconds
-        mainHandler.postDelayed({
-            if (!captured.get()) {
-                ScreenCaptureBridge.reportError("Zeitüberschreitung bei der Bildschirmaufnahme.")
-                cleanupAndStop()
-            }
-        }, 4000L)
+        if (!continuousMode) {
+            mainHandler.postDelayed({
+                if (!singleFrameCaptured.get()) {
+                    ScreenCaptureBridge.reportError("Zeitüberschreitung bei der Bildschirmaufnahme.")
+                    cleanupAndStop()
+                }
+            }, 4000L)
+        }
     }
 
     private fun displayMetrics(): Triple<Int, Int, Int> {
@@ -194,23 +227,27 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun cleanupAndStop() {
-        mainHandler.removeCallbacksAndMessages(null)
+    private fun releaseProjectionResources() {
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }
         imageReader = null
         runCatching { mediaProjection?.stop() }
         mediaProjection = null
+    }
+
+    private fun cleanupAndStop() {
+        mainHandler.removeCallbacksAndMessages(null)
+        releaseProjectionResources()
+        ScreenCaptureBridge.setContinuousActive(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
-        runCatching { virtualDisplay?.release() }
-        runCatching { imageReader?.close() }
-        runCatching { mediaProjection?.stop() }
+        releaseProjectionResources()
+        ScreenCaptureBridge.setContinuousActive(false)
         super.onDestroy()
     }
 
@@ -227,11 +264,25 @@ class ScreenCaptureService : Service() {
     }
 
     private fun buildNotification(): Notification {
+        val openPending = PendingIntent.getActivity(
+            this,
+            30,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopPending = PendingIntent.getService(
+            this,
+            31,
+            Intent(this, ScreenCaptureService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(getString(R.string.screen_notification_title))
             .setContentText(getString(R.string.screen_notification_text))
             .setOngoing(true)
+            .setContentIntent(openPending)
+            .addAction(android.R.drawable.ic_media_pause, "Stoppen", stopPending)
             .build()
     }
 
@@ -241,11 +292,22 @@ class ScreenCaptureService : Service() {
         const val ACTION_STOP = "com.example.screencapture.ACTION_STOP"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
+        const val EXTRA_CONTINUOUS_MODE = "extra_continuous_mode"
+        private const val CONTINUOUS_FRAME_INTERVAL_MS = 1100L
+
+        fun startContinuous(context: Context, resultCode: Int, data: Intent) {
+            startProjection(context, resultCode, data, continuous = true)
+        }
 
         fun startOneShot(context: Context, resultCode: Int, data: Intent) {
+            startProjection(context, resultCode, data, continuous = false)
+        }
+
+        private fun startProjection(context: Context, resultCode: Int, data: Intent, continuous: Boolean) {
             val intent = Intent(context, ScreenCaptureService::class.java).apply {
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_RESULT_DATA, data)
+                putExtra(EXTRA_CONTINUOUS_MODE, continuous)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -256,6 +318,7 @@ class ScreenCaptureService : Service() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, ScreenCaptureService::class.java))
+            ScreenCaptureBridge.setContinuousActive(false)
         }
     }
 }
