@@ -119,13 +119,32 @@ jobs:
           INPUT_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           INPUT_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              if ! tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore; then
+                rm -f debug.keystore
+                echo "::warning::debug.keystore.base64 konnte nicht dekodiert werden – erzeuge neuen Debug-Keystore."
+              fi
+            fi
+          fi
+          if [ ! -s debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
           STORE_PW="${INPUT_STORE_PASSWORD:-aaZarUpload2026}"
           KEY_PW="${INPUT_KEY_PASSWORD:-$STORE_PW}"
           if [ -n "$UPLOAD_KEYSTORE_BASE64" ]; then
-            printf '%s' "$UPLOAD_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > my-upload-key.jks
+            if ! printf '%s' "$UPLOAD_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > my-upload-key.jks; then
+              echo "::error::UPLOAD_KEYSTORE_BASE64 Secret ist kein gueltiges Base64."
+              exit 1
+            fi
           else
             keytool -genkeypair -v \
               -keystore my-upload-key.jks \
@@ -141,8 +160,20 @@ jobs:
           echo "STORE_PASSWORD=$STORE_PW" >> "$GITHUB_ENV"
           echo "KEY_PASSWORD=$KEY_PW" >> "$GITHUB_ENV"
 
-      - name: Build Debug & Release APKs
-        run: gradle :app:assembleDebug :app:assembleRelease --no-daemon
+      - name: Build Debug APK
+        run: |
+          set -o pipefail
+          if ! gradle :app:assembleDebug --no-daemon --no-configuration-cache -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" 2>&1 | tee /tmp/gradle-debug.log; then
+            ERR=$(grep -E "FAILURE:|What went wrong:|e: |Execution failed|error:" /tmp/gradle-debug.log | head -n 8 | tr '\n' ' ')
+            echo "::error::Debug APK Build fehlgeschlagen: ${ERR:-siehe Build-Log}"
+            {
+              echo "### Debug APK Build-Fehler"
+              echo '```'
+              tail -n 60 /tmp/gradle-debug.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Upload aaZar Debug APK (Firebase SHA-1)
         uses: actions/upload-artifact@v4
@@ -150,6 +181,21 @@ jobs:
           name: aazar-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Build Release APK
+        run: |
+          set -o pipefail
+          if ! gradle :app:assembleRelease --no-daemon --no-configuration-cache -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" 2>&1 | tee /tmp/gradle-release.log; then
+            ERR=$(grep -E "FAILURE:|What went wrong:|e: |Execution failed|error:" /tmp/gradle-release.log | head -n 8 | tr '\n' ' ')
+            echo "::error::Release APK Build fehlgeschlagen: ${ERR:-siehe Build-Log}"
+            {
+              echo "### Release APK Build-Fehler"
+              echo '```'
+              tail -n 60 /tmp/gradle-release.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Upload aaZar Release APK
         uses: actions/upload-artifact@v4
