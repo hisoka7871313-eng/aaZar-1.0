@@ -85,7 +85,6 @@ import androidx.navigation.compose.rememberNavController
 import com.example.data.ai.configureAppCheck
 import com.example.system.PermissionChecker
 import com.example.ui.AaZarViewModel
-import com.example.ui.auth.attemptAutoSignIn
 import com.example.ui.auth.authStateFlow
 import com.example.ui.auth.signOutUser
 import com.example.ui.components.SensitiveActionConfirmationDialog
@@ -132,25 +131,29 @@ class MainActivity : ComponentActivity() {
                 val context = LocalContext.current
                 val scope = rememberCoroutineScope()
                 val credentialManager = remember(context) { CredentialManager.create(context) }
-                val currentUser by Firebase.auth.authStateFlow().collectAsStateWithLifecycle(
+                val observedAuthUser by Firebase.auth.authStateFlow().collectAsStateWithLifecycle(
                     initialValue = Firebase.auth.currentUser
                 )
+                var directAuthUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+                val lifecycleOwner = LocalLifecycleOwner.current
 
-                LaunchedEffect(Unit) {
-                    if (Firebase.auth.currentUser == null) {
-                        attemptAutoSignIn(
-                            context = context,
-                            credentialManager = credentialManager,
-                            onAuthSuccess = {},
-                            onUnauthenticated = {},
-                            scope = scope
-                        )
+                DisposableEffect(lifecycleOwner) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME) {
+                            directAuthUser = Firebase.auth.currentUser
+                        }
                     }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                 }
 
-                val signedInUser = currentUser
+                val signedInUser = observedAuthUser ?: directAuthUser
                 if (signedInUser == null) {
-                    AuthScreen(onAuthSuccess = {})
+                    AuthScreen(
+                        onAuthSuccess = {
+                            directAuthUser = Firebase.auth.currentUser
+                        }
+                    )
                 } else {
                     key(signedInUser.uid) {
                         val application = context.applicationContext as Application
@@ -173,7 +176,8 @@ class MainActivity : ComponentActivity() {
                                 signOutUser(
                                     credentialManager = credentialManager,
                                     scope = scope,
-                                    onBeforeAuthSignOut = { userViewModel.prepareForSignOut() }
+                                    onBeforeAuthSignOut = { userViewModel.prepareForSignOut() },
+                                    onSignOutComplete = { directAuthUser = null }
                                 )
                             },
                             viewModel = userViewModel

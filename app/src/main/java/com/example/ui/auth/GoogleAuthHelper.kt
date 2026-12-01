@@ -2,12 +2,15 @@ package com.example.ui.auth
 
 import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -98,21 +101,33 @@ fun onGoogleSignInClicked(
 
     scope.launch {
         try {
-            val activityContext = context as? Activity ?: context
+            val activityContext = context.findActivity() ?: context
             val cred = credentialManager.getCredential(activityContext, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-                onAuthSuccess()
+                val authResult = Firebase.auth.signInWithCredential(
+                    GoogleAuthProvider.getCredential(token, null)
+                ).await()
+                if (authResult.user != null || Firebase.auth.currentUser != null) {
+                    onAuthSuccess()
+                } else {
+                    onAuthError("Firebase-Sitzung konnte nach Google-Login nicht gestartet werden.")
+                }
             } else {
-                onAuthError("Unerwarteter Anmeldetyp erhalten.")
+                onAuthError("Unerwarteter Anmeldetyp erhalten (${cred.type}).")
             }
         } catch (e: GetCredentialCancellationException) {
-            Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
+            Log.w("Auth", "Google Sign-In flow cancelled or rejected: ${e.message}", e)
             onAuthCancelled()
+        } catch (e: NoCredentialException) {
+            Log.w("Auth", "No Google credential available: ${e.message}", e)
+            onAuthError("Kein passendes Google-Konto gefunden oder APK-Signatur nicht autorisiert.")
+        } catch (e: GetCredentialException) {
+            Log.e("Auth", "CredentialManager error (${e.type}): ${e.message}", e)
+            onAuthError("Google Sign-In Fehler (${e.type}): ${e.localizedMessage ?: e.message ?: "Unbekannt"}")
         } catch (e: Exception) {
             Log.e("Auth", "Google Sign-In failed", e)
-            onAuthError(e.localizedMessage ?: "Google-Anmeldung fehlgeschlagen.")
+            onAuthError("Anmeldung fehlgeschlagen: ${e.localizedMessage ?: e.javaClass.simpleName}")
         }
     }
 }
@@ -140,6 +155,12 @@ fun signOutUser(
             }
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 private fun getDefaultWebClientId(context: Context): String? {

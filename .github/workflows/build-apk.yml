@@ -166,6 +166,7 @@ jobs:
             fi
           fi
           if [ ! -s debug.keystore ]; then
+            echo "::warning::debug.keystore.base64 fehlt im Repo! Erzeuge Ersatz-Keystore (Google Sign-In koennte am SHA-1 scheitern)."
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -storepass android \
@@ -175,6 +176,11 @@ jobs:
               -keysize 2048 \
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          DBG_SHA1=$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -i "SHA1:" | head -n 1 || true)
+          echo "Debug Keystore $DBG_SHA1"
+          if ! echo "$DBG_SHA1" | grep -iq "7A:81:27:24:05:97:4A:97:B6:85:BC:05:E8:08:B6:11:98:4D:6C:A3"; then
+            echo "::warning::Debug-Keystore SHA-1 weicht von Firebase (7A:81:27:24:...) ab! Google Sign-In kann abgelehnt werden."
           fi
           STORE_PW="${INPUT_STORE_PASSWORD:-aaZarUpload2026}"
           KEY_PW="${INPUT_KEY_PASSWORD:-$STORE_PW}"
