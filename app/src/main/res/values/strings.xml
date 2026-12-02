@@ -9,6 +9,7 @@
     <string name="nav_chat">Chat</string>
     <string name="nav_voice">Sprache</string>
     <string name="nav_screen">Bildschirm</string>
+    <string name="nav_camera">Kamera-KI</string>
     <string name="nav_history">Verlauf</string>
     <string name="nav_settings">System</string>
 

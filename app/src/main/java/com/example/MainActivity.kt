@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import com.example.ui.screens.CameraVisionScreen
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,12 +31,14 @@ import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.ScreenshotMonitor
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.ScreenshotMonitor
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.ButtonDefaults
@@ -208,6 +211,7 @@ class MainActivity : ComponentActivity() {
         const val DESTINATION_CHAT = "chat"
         const val DESTINATION_VOICE = "voice"
         const val DESTINATION_SCREEN = "screen"
+        const val DESTINATION_CAMERA = "camera"
         const val DESTINATION_HISTORY = "history"
         const val DESTINATION_SETTINGS = "settings"
     }
@@ -242,6 +246,13 @@ private val NAV_ITEMS = listOf(
         selectedIcon = Icons.Filled.ScreenshotMonitor,
         unselectedIcon = Icons.Outlined.ScreenshotMonitor,
         testTag = "nav_screen"
+    ),
+    AaZarNavItem(
+        route = MainActivity.DESTINATION_CAMERA,
+        labelRes = R.string.nav_camera,
+        selectedIcon = Icons.Filled.PhotoCamera,
+        unselectedIcon = Icons.Outlined.PhotoCamera,
+        testTag = "nav_camera"
     ),
     AaZarNavItem(
         route = MainActivity.DESTINATION_HISTORY,
@@ -609,6 +620,22 @@ fun AaZarApp(
                                 onClearCapturedScreen = { viewModel.clearCapturedScreen() },
                                 onExecuteSuggestion = { action, isSensitive ->
                                     viewModel.executeActionDirectly(action, requireConfirmation = isSensitive)
+                                }
+                            )
+                        }
+                        composable(MainActivity.DESTINATION_CAMERA) {
+                            CameraVisionScreen(
+                                state = state,
+                                onAnalyzeCameraBitmap = { _, prompt ->
+                                    viewModel.analyzeScreenContext(prompt)
+                                },
+                                onProjectBitmap = { _, title ->
+                                    com.example.overlay.OverlayStateBridge.emitVisualEffect(
+                                        com.example.overlay.OverlayVisualEffect.ProjectOnScreen(
+                                            queryOrUrl = title,
+                                            title = title
+                                        )
+                                    )
                                 }
                             )
                         }

@@ -49,14 +49,19 @@ fun configureAppCheck(context: Context, intent: Intent?): Boolean {
                 metaPrefs.edit()
                     .putBoolean(INJECTED_BY_INTENT_KEY, true)
                     .commit()
-                Log.d(TAG, "App Check debug secret configured successfully.")
+                Log.w("AaZarAppCheck", ">>> FIREBASE APP CHECK DEBUG TOKEN (Intent): $debugToken")
                 FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                     DebugAppCheckProviderFactory.getInstance()
                 )
-                Log.d(TAG, "DebugAppCheckProviderFactory installed.")
                 true
             } else if (metaPrefs.getBoolean(INJECTED_BY_INTENT_KEY, false)) {
-                Log.d(TAG, "Reusing previously injected App Check debug secret.")
+                val persistenceKey = FirebaseApp.getInstance().persistenceKey
+                val prefs = context.getSharedPreferences(
+                    "$DEBUG_STORE_PREFIX$persistenceKey",
+                    Context.MODE_PRIVATE
+                )
+                val storedToken = prefs.getString(DEBUG_SECRET_KEY, "unbekannt")
+                Log.w("AaZarAppCheck", ">>> FIREBASE APP CHECK DEBUG TOKEN (Gespeichert): $storedToken")
                 FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                     DebugAppCheckProviderFactory.getInstance()
                 )
@@ -68,7 +73,21 @@ fun configureAppCheck(context: Context, intent: Intent?): Boolean {
                 Log.d(TAG, "No harness debug token found; RecaptchaAppCheckProviderFactory installed.")
                 true
             } else {
-                Log.w(TAG, "No debug token or recaptcha_site_key found; falling back to DebugAppCheckProviderFactory.")
+                val persistenceKey = FirebaseApp.getInstance().persistenceKey
+                val prefs = context.getSharedPreferences(
+                    "$DEBUG_STORE_PREFIX$persistenceKey",
+                    Context.MODE_PRIVATE
+                )
+                var storedToken = prefs.getString(DEBUG_SECRET_KEY, null)
+                if (storedToken.isNullOrEmpty()) {
+                    storedToken = java.util.UUID.randomUUID().toString()
+                    prefs.edit().putString(DEBUG_SECRET_KEY, storedToken).commit()
+                }
+                Log.w("AaZarAppCheck", "================================================================")
+                Log.w("AaZarAppCheck", "🔥 FIREBASE APP CHECK DEBUG TOKEN FÜR FIREBASE CONSOLE:")
+                Log.w("AaZarAppCheck", "Token: $storedToken")
+                Log.w("AaZarAppCheck", "Kopiere diesen Token in die Firebase Console unter App Check > Apps > Debug-Tokens.")
+                Log.w("AaZarAppCheck", "================================================================")
                 FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                     DebugAppCheckProviderFactory.getInstance()
                 )
