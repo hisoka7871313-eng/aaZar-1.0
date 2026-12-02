@@ -590,7 +590,13 @@ fun AaZarApp(
                                 onRequestContinuousScreenCapture = {
                                     pendingContinuousCapture = true
                                     val mpm = context.getSystemService(MediaProjectionManager::class.java)
-                                    mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+                                    if (mpm != null) {
+                                        mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+                                    } else {
+                                        com.example.screencapture.ScreenCaptureBridge.reportError(
+                                            "Bildschirmaufnahme wird von diesem Gerät nicht unterstützt."
+                                        )
+                                    }
                                 },
                                 onStopContinuousScreenCapture = { viewModel.stopContinuousScreenCapture() },
                                 onPickScreenshotFromGallery = {

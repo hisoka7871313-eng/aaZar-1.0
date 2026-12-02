@@ -86,8 +86,16 @@ fun ChatScreen(
     val isLoading = state.chatState is ChatUiState.Loading || state.chatState is ChatUiState.Streaming
 
     LaunchedEffect(state.chatMessages.size, state.chatState) {
-        if (state.chatMessages.isNotEmpty()) {
-            listState.animateScrollToItem(state.chatMessages.lastIndex)
+        val hasFooter = state.chatState !is ChatUiState.Idle
+        val hasEmptyCard = state.chatMessages.isEmpty() && !hasFooter
+        val totalItems = (if (hasEmptyCard) 1 else 0) + state.chatMessages.size + (if (hasFooter) 1 else 0)
+        if (totalItems > 0) {
+            val targetIndex = totalItems - 1
+            if (state.chatState is ChatUiState.Streaming) {
+                listState.scrollToItem(targetIndex)
+            } else {
+                listState.animateScrollToItem(targetIndex)
+            }
         }
     }
 

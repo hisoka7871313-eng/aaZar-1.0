@@ -153,56 +153,59 @@ jobs:
 
       - name: Prepare Keystores
         env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
           UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
           INPUT_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           INPUT_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              if ! tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore; then
-                rm -f debug.keystore
-                echo "::warning::debug.keystore.base64 konnte nicht dekodiert werden – erzeuge neuen Debug-Keystore."
-              fi
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            if ! printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore; then
+              rm -f debug.keystore
+              echo "::error::DEBUG_KEYSTORE_BASE64 Secret ist kein gueltiges Base64."
+              exit 1
+            fi
+          elif [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            if ! tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore; then
+              rm -f debug.keystore
+              echo "::error::debug.keystore.base64 konnte nicht dekodiert werden."
+              exit 1
             fi
           fi
           if [ ! -s debug.keystore ]; then
-            echo "::warning::debug.keystore.base64 fehlt im Repo! Erzeuge Ersatz-Keystore (Google Sign-In koennte am SHA-1 scheitern)."
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+            echo "::error::debug.keystore.base64 fehlt im Repo und DEBUG_KEYSTORE_BASE64 Secret ist nicht gesetzt! Ohne diesen Keystore schlaegt Google Sign-In fehl."
+            {
+              echo "### Fehlender Debug-Keystore"
+              echo "Bitte stelle sicher, dass die Datei \`debug.keystore.base64\` aus AI Studio mit nach GitHub gepusht wurde (oder lege das GitHub Secret \`DEBUG_KEYSTORE_BASE64\` an)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
           DBG_SHA1=$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -i "SHA1:" | head -n 1 || true)
           echo "Debug Keystore $DBG_SHA1"
           if ! echo "$DBG_SHA1" | grep -iq "7A:81:27:24:05:97:4A:97:B6:85:BC:05:E8:08:B6:11:98:4D:6C:A3"; then
-            echo "::warning::Debug-Keystore SHA-1 weicht von Firebase (7A:81:27:24:...) ab! Google Sign-In kann abgelehnt werden."
+            echo "::error::Debug-Keystore SHA-1 ($DBG_SHA1) stimmt nicht mit Firebase (7A:81:27:24:05:97:4A:97:B6:85:BC:05:E8:08:B6:11:98:4D:6C:A3) ueberein!"
+            {
+              echo "### Keystore SHA-1 stimmt nicht ueberein"
+              echo "Erwartet: \`7A:81:27:24:05:97:4A:97:B6:85:BC:05:E8:08:B6:11:98:4D:6C:A3\`"
+              echo "Gefunden: \`$DBG_SHA1\`"
+              echo "Bitte pushe die originale \`debug.keystore.base64\` aus AI Studio."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
-          STORE_PW="${INPUT_STORE_PASSWORD:-aaZarUpload2026}"
-          KEY_PW="${INPUT_KEY_PASSWORD:-$STORE_PW}"
           if [ -n "$UPLOAD_KEYSTORE_BASE64" ]; then
+            STORE_PW="${INPUT_STORE_PASSWORD:-aaZarUpload2026}"
+            KEY_PW="${INPUT_KEY_PASSWORD:-$STORE_PW}"
             if ! printf '%s' "$UPLOAD_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > my-upload-key.jks; then
               echo "::error::UPLOAD_KEYSTORE_BASE64 Secret ist kein gueltiges Base64."
               exit 1
             fi
+            echo "HAS_UPLOAD_KEYSTORE=true" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PATH=$PWD/my-upload-key.jks" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$STORE_PW" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PW" >> "$GITHUB_ENV"
           else
-            keytool -genkeypair -v \
-              -keystore my-upload-key.jks \
-              -storepass "$STORE_PW" \
-              -alias upload \
-              -keypass "$KEY_PW" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=aaZar,O=aaZar,C=DE"
+            echo "HAS_UPLOAD_KEYSTORE=false" >> "$GITHUB_ENV"
+            echo "UPLOAD_KEYSTORE_BASE64 nicht gesetzt -> baue nur die mit Firebase SHA-1 signierte Debug APK (aazar-debug-apk)."
           fi
-          echo "KEYSTORE_PATH=$PWD/my-upload-key.jks" >> "$GITHUB_ENV"
-          echo "STORE_PASSWORD=$STORE_PW" >> "$GITHUB_ENV"
-          echo "KEY_PASSWORD=$KEY_PW" >> "$GITHUB_ENV"
 
       - name: Build Debug APK
         run: |
@@ -227,6 +230,7 @@ jobs:
           if-no-files-found: error
 
       - name: Build Release APK
+        if: env.HAS_UPLOAD_KEYSTORE == 'true'
         run: |
           set -o pipefail
           if ! gradle :app:assembleRelease --no-daemon --no-configuration-cache -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" 2>&1 | tee /tmp/gradle-release.log; then
@@ -242,6 +246,7 @@ jobs:
           fi
 
       - name: Upload aaZar Release APK
+        if: env.HAS_UPLOAD_KEYSTORE == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: aazar-release-apk

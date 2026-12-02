@@ -20,14 +20,25 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.overlay.OverlayStateBridge
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 object WakeWordBridge {
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+    private val _isPausedByPrimaryMic = MutableStateFlow(false)
+    val isPausedByPrimaryMic: StateFlow<Boolean> = _isPausedByPrimaryMic.asStateFlow()
 
     private val _lastHeardSnippet = MutableStateFlow<String?>(null)
     val lastHeardSnippet: StateFlow<String?> = _lastHeardSnippet.asStateFlow()
@@ -40,6 +51,10 @@ object WakeWordBridge {
 
     private val _noiseFilterLevel = MutableStateFlow(2)
     val noiseFilterLevel: StateFlow<Int> = _noiseFilterLevel.asStateFlow()
+
+    fun setPausedByPrimaryMic(paused: Boolean) {
+        _isPausedByPrimaryMic.value = paused
+    }
 
     fun setNoiseFilterLevel(level: Int) {
         _noiseFilterLevel.value = level.coerceIn(1, 3)
@@ -77,11 +92,31 @@ object WakeWordBridge {
 class WakeWordForegroundService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var recognizer: SpeechRecognizer? = null
     private var isActive = false
     private val noiseFilter = AudioNoiseSpeechFilter(initialLevel = WakeWordBridge.noiseFilterLevel.value)
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        serviceScope.launch {
+            WakeWordBridge.isPausedByPrimaryMic.collect { paused ->
+                if (!isActive) return@collect
+                if (paused) {
+                    mainHandler.removeCallbacksAndMessages(null)
+                    recognizer?.let {
+                        runCatching { it.cancel() }
+                        runCatching { it.destroy() }
+                    }
+                    recognizer = null
+                } else {
+                    scheduleNextListenCycle(450L)
+                }
+            }
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -89,28 +124,45 @@ class WakeWordForegroundService : Service() {
             return START_NOT_STICKY
         }
 
+        val micGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!micGranted) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         ensureChannel()
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: SecurityException) {
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         if (!isActive) {
             isActive = true
             WakeWordBridge.setRunning(true)
-            scheduleNextListenCycle(150L)
+            if (!WakeWordBridge.isPausedByPrimaryMic.value) {
+                scheduleNextListenCycle(150L)
+            }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         isActive = false
+        serviceScope.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         mainHandler.post {
             recognizer?.let {
@@ -125,13 +177,14 @@ class WakeWordForegroundService : Service() {
     }
 
     private fun scheduleNextListenCycle(delayMs: Long) {
-        if (!isActive) return
+        if (!isActive || WakeWordBridge.isPausedByPrimaryMic.value) return
         mainHandler.removeCallbacksAndMessages(null)
         mainHandler.postDelayed({ startWakeWordPass() }, delayMs)
     }
 
     private fun startWakeWordPass() {
-        if (!isActive || !SpeechRecognizer.isRecognitionAvailable(this)) {
+        if (!isActive || WakeWordBridge.isPausedByPrimaryMic.value) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             stopSelf()
             return
         }

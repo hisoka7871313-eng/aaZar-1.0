@@ -92,6 +92,7 @@ class VoiceController(
 
             stopSpeakingInternal()
             destroyRecognizerInternal()
+            WakeWordBridge.setPausedByPrimaryMic(true)
             noiseFilter.resetSession()
 
             val recognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
@@ -118,6 +119,7 @@ class VoiceController(
                 override fun onEndOfSpeech() {}
 
                 override fun onError(error: Int) {
+                    destroyRecognizerInternal()
                     val msg = when (error) {
                         SpeechRecognizer.ERROR_AUDIO -> "Audioaufnahme fehlgeschlagen."
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mikrofon-Berechtigung fehlt."
@@ -128,6 +130,7 @@ class VoiceController(
                         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Keine Spracheingabe empfangen."
                         else -> "Spracherkennung unterbrochen (Code $error)."
                     }
+                    WakeWordBridge.setPausedByPrimaryMic(false)
                     _noiseTelemetry.value = noiseFilter.currentTelemetry("Bereit")
                     _voiceState.value = VoiceUiState.Error(msg)
                 }
@@ -136,6 +139,8 @@ class VoiceController(
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                     val recognized = matches?.firstOrNull()?.trim().orEmpty()
+                    destroyRecognizerInternal()
+                    WakeWordBridge.setPausedByPrimaryMic(false)
                     _voiceState.value = VoiceUiState.Idle
 
                     if (recognized.isBlank()) {
@@ -177,7 +182,14 @@ class VoiceController(
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1400L)
             }
             _voiceState.value = VoiceUiState.Listening()
-            recognizer.startListening(intent)
+            runCatching { recognizer.startListening(intent) }.onFailure { err ->
+                destroyRecognizerInternal()
+                WakeWordBridge.setPausedByPrimaryMic(false)
+                _noiseTelemetry.value = noiseFilter.currentTelemetry("Fehler")
+                _voiceState.value = VoiceUiState.Error(
+                    "Spracherkennung konnte nicht gestartet werden: ${err.localizedMessage ?: "Unbekannter Fehler"}"
+                )
+            }
         }
     }
 
@@ -185,6 +197,7 @@ class VoiceController(
         mainHandler.post {
             destroyRecognizerInternal()
             stopSpeakingInternal()
+            WakeWordBridge.setPausedByPrimaryMic(false)
             _voiceState.value = VoiceUiState.Idle
             _noiseTelemetry.value = noiseFilter.currentTelemetry("Gestoppt")
         }
@@ -208,6 +221,7 @@ class VoiceController(
     fun release() {
         mainHandler.post {
             destroyRecognizerInternal()
+            WakeWordBridge.setPausedByPrimaryMic(false)
             textToSpeech?.stop()
             textToSpeech?.shutdown()
             textToSpeech = null

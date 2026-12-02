@@ -61,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -831,15 +832,17 @@ fun HomeScreen(
                                 )
                             }
 
-                            val displayedApps = if (showAllApps) {
-                                val q = appSearchQuery.trim()
-                                if (q.isBlank()) state.supportedApps
-                                else state.supportedApps.filter {
-                                    it.label.contains(q, ignoreCase = true) ||
-                                        it.packageName.contains(q, ignoreCase = true)
+                            val displayedApps = remember(state.supportedApps, showAllApps, appSearchQuery) {
+                                if (showAllApps) {
+                                    val q = appSearchQuery.trim()
+                                    if (q.isBlank()) state.supportedApps
+                                    else state.supportedApps.filter {
+                                        it.label.contains(q, ignoreCase = true) ||
+                                            it.packageName.contains(q, ignoreCase = true)
+                                    }
+                                } else {
+                                    state.supportedApps.take(8)
                                 }
-                            } else {
-                                state.supportedApps.take(8)
                             }
 
                             FlowRow(

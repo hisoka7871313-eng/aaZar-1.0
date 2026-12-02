@@ -117,23 +117,24 @@ object PermissionChecker {
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
             Uri.parse("package:${context.packageName}")
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
+        runCatching { context.startActivity(intent) }.onFailure { openAppDetailsSettings(context) }
     }
 
     fun openAccessibilitySettings(context: Context) {
         val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
+        runCatching { context.startActivity(intent) }.onFailure { openAppDetailsSettings(context) }
     }
 
     fun openNotificationListenerSettings(context: Context) {
         val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
+        runCatching { context.startActivity(intent) }.onFailure { openAppDetailsSettings(context) }
     }
 
     fun openUsageStatsSettings(context: Context) {
-        AppUsageStatsProvider.openUsageStatsSettings(context)
+        runCatching { AppUsageStatsProvider.openUsageStatsSettings(context) }
+            .onFailure { openAppDetailsSettings(context) }
     }
 
     fun openAppDetailsSettings(context: Context) {
@@ -141,7 +142,7 @@ object PermissionChecker {
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             Uri.parse("package:${context.packageName}")
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
+        runCatching { context.startActivity(intent) }
     }
 
     fun queryLaunchableApps(context: Context): List<SupportedAppInfo> {

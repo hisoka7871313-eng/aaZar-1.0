@@ -91,14 +91,20 @@ class ScreenCaptureService : Service() {
 
         ensureChannel()
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: SecurityException) {
+            ScreenCaptureBridge.reportError("Bildschirmfreigabe konnte nicht im Hintergrund gestartet werden.")
+            cleanupAndStop()
+            return START_NOT_STICKY
         }
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -118,7 +124,7 @@ class ScreenCaptureService : Service() {
         }
 
         startProjectionCapture(resultCode, resultData)
-        return if (continuousMode) START_REDELIVER_INTENT else START_NOT_STICKY
+        return START_NOT_STICKY
     }
 
     private fun startProjectionCapture(resultCode: Int, data: Intent) {
@@ -126,8 +132,8 @@ class ScreenCaptureService : Service() {
         singleFrameCaptured.set(false)
         lastFrameDeliveredAtMs.set(0L)
 
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val projection = mpm.getMediaProjection(resultCode, data)
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        val projection = mpm?.let { runCatching { it.getMediaProjection(resultCode, data) }.getOrNull() }
         if (projection == null) {
             ScreenCaptureBridge.reportError("MediaProjection konnte nicht gestartet werden.")
             cleanupAndStop()
@@ -167,11 +173,12 @@ class ScreenCaptureService : Service() {
 
                 val plane = image.planes[0]
                 val buffer = plane.buffer
-                val pixelStride = plane.pixelStride
+                val pixelStride = plane.pixelStride.coerceAtLeast(1)
                 val rowStride = plane.rowStride
-                val rowPadding = rowStride - pixelStride * targetWidth
+                val rowPadding = (rowStride - pixelStride * targetWidth).coerceAtLeast(0)
+                val paddedWidth = targetWidth + rowPadding / pixelStride
                 val rawBitmap = Bitmap.createBitmap(
-                    targetWidth + rowPadding / pixelStride,
+                    paddedWidth,
                     targetHeight,
                     Bitmap.Config.ARGB_8888
                 )

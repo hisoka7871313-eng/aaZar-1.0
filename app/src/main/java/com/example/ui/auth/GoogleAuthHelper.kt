@@ -32,6 +32,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
+import kotlinx.coroutines.withTimeoutOrNull
+
+private const val REGISTERED_FIREBASE_SHA1 =
+    "7A:81:27:24:05:97:4A:97:B6:85:BC:05:E8:08:B6:11:98:4D:6C:A3"
+
 internal fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     val listener = FirebaseAuth.AuthStateListener { auth ->
         trySend(auth.currentUser)
@@ -69,7 +74,11 @@ fun attemptAutoSignIn(
 
     scope.launch {
         try {
-            val cred = credentialManager.getCredential(context, request).credential
+            val activityContext = context.findActivity() ?: context
+            val response = withTimeoutOrNull(3_500L) {
+                credentialManager.getCredential(activityContext, request)
+            }
+            val cred = response?.credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
                 Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
@@ -123,15 +132,23 @@ fun onGoogleSignInClicked(
             val sha1 = getAppSigningSha1(context) ?: "unbekannt"
             val detail = e.errorMessage?.toString()?.takeIf { it.isNotBlank() } ?: e.message ?: "abgebrochen"
             Log.w("Auth", "Google Sign-In flow cancelled or rejected ($detail), sha1=$sha1", e)
-            onAuthCancelled(
+            val msg = if (!sha1.equals(REGISTERED_FIREBASE_SHA1, ignoreCase = true) && sha1 != "unbekannt") {
+                "Diese APK wurde mit einem nicht registrierten Schlüssel signiert.\n" +
+                    "Deinstalliere aaZar zuerst vom Handy und installiere dann die 'aazar-debug-apk'.\n" +
+                    "APK SHA-1: $sha1"
+            } else {
                 "Google-Anmeldung abgebrochen ($detail).\nAPK SHA-1: $sha1"
-            )
+            }
+            onAuthCancelled(msg)
         } catch (e: NoCredentialException) {
             val sha1 = getAppSigningSha1(context) ?: "unbekannt"
             Log.w("Auth", "No Google credential available: ${e.message}, sha1=$sha1", e)
-            onAuthError(
-                "Kein passendes Google-Konto oder SHA-1 nicht in Firebase hinterlegt.\nAPK SHA-1: $sha1"
-            )
+            val msg = if (!sha1.equals(REGISTERED_FIREBASE_SHA1, ignoreCase = true) && sha1 != "unbekannt") {
+                "Signatur stimmt nicht mit Firebase überein! Installiere die 'aazar-debug-apk' neu.\nAPK SHA-1: $sha1"
+            } else {
+                "Kein passendes Google-Konto auf diesem Gerät gefunden oder Play-Dienste blockiert.\nAPK SHA-1: $sha1"
+            }
+            onAuthError(msg)
         } catch (e: GetCredentialException) {
             val sha1 = getAppSigningSha1(context) ?: "unbekannt"
             Log.e("Auth", "CredentialManager error (${e.type}): ${e.message}, sha1=$sha1", e)

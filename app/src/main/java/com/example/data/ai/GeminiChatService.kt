@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
+import org.json.JSONException
 import org.json.JSONObject
 import java.util.Locale
 
@@ -386,13 +387,13 @@ class GeminiChatService {
                     accumulated.isEmpty() &&
                     isQuotaOrHighDemandError(e)
                 if (!canFallback) {
-                    throw e
+                    throw translateGeminiError(e)
                 }
                 Log.w(TAG, "Switching from $modelName to fallback model ${candidates[index + 1]}")
             }
         }
 
-        throw lastException ?: IllegalStateException("Gemini-Anfrage fehlgeschlagen.")
+        throw translateGeminiError(lastException ?: IllegalStateException("Gemini-Anfrage fehlgeschlagen."))
     }
 
     suspend fun interpretCommand(
@@ -430,7 +431,7 @@ class GeminiChatService {
             ).text ?: throw IllegalStateException("Gemini hat keine Antwort zurückgegeben.")
         }
 
-        val json = JSONObject(rawJson)
+        val json = parseJsonObjectSafely(rawJson)
         val thoughtSummary = json.optString("thoughtSummary").takeIf { it.isNotBlank() && it != "null" }
         val reply = json.optString("assistantReply").ifBlank { "Befehl verarbeitet." }
         val actionType = json.optString("actionType", "ANSWER_ONLY")
@@ -552,7 +553,7 @@ class GeminiChatService {
             ).text ?: throw IllegalStateException("Gemini hat keine Bildschirmanalyse zurückgegeben.")
         }
 
-        val json = JSONObject(rawJson)
+        val json = parseJsonObjectSafely(rawJson)
         val summary = json.optString("contextSummary").ifBlank { "Keine Beschreibung verfügbar." }
         val suggestionsArray = json.optJSONArray("suggestions")
         val suggestions = buildList {
@@ -619,13 +620,48 @@ class GeminiChatService {
                 lastError = e
                 val canFallback = index < candidates.lastIndex && isQuotaOrHighDemandError(e)
                 if (!canFallback) {
-                    throw e
+                    throw translateGeminiError(e)
                 }
                 Log.w(TAG, "Switching from $modelName to fallback model ${candidates[index + 1]}")
             }
         }
 
-        throw lastError ?: IllegalStateException("Gemini-Anfrage fehlgeschlagen.")
+        throw translateGeminiError(lastError ?: IllegalStateException("Gemini-Anfrage fehlgeschlagen."))
+    }
+
+    private fun parseJsonObjectSafely(raw: String): JSONObject {
+        return try {
+            JSONObject(raw)
+        } catch (e: JSONException) {
+            val start = raw.indexOf('{')
+            val end = raw.lastIndexOf('}')
+            if (start >= 0 && end > start) {
+                try {
+                    JSONObject(raw.substring(start, end + 1))
+                } catch (inner: JSONException) {
+                    Log.e(TAG, "Malformed JSON from Gemini: ${raw.take(240)}", inner)
+                    throw IllegalStateException("Gemini-Antwort hatte ein ungültiges Format. Bitte erneut versuchen.")
+                }
+            } else {
+                Log.e(TAG, "Non-JSON response from Gemini: ${raw.take(240)}", e)
+                throw IllegalStateException("Gemini-Antwort konnte nicht verarbeitet werden. Bitte erneut versuchen.")
+            }
+        }
+    }
+
+    private fun translateGeminiError(error: Exception): Exception {
+        val raw = error.message.orEmpty()
+        val lower = raw.lowercase(Locale.ROOT)
+        val friendly = when {
+            lower.contains("appcheck") || lower.contains("app check") || lower.contains("403") ->
+                "Firebase App Check hat die Anfrage abgelehnt (${raw.take(120)})."
+            lower.contains("unknownhost") || lower.contains("unable to resolve host") || lower.contains("network") ->
+                "Keine stabile Internetverbindung zu Gemini."
+            isQuotaOrHighDemandError(error) ->
+                "Gemini-Gratislimit oder Serverauslastung vorübergehend erreicht. Bitte kurz warten."
+            else -> return error
+        }
+        return IllegalStateException(friendly, error)
     }
 
     private fun isQuotaOrHighDemandError(error: Throwable): Boolean {

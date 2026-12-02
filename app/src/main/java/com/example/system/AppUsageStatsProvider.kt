@@ -135,7 +135,7 @@ object AppUsageStatsProvider {
 
         for (stat in rawStats) {
             val fg = stat.totalTimeInForeground
-            if (fg <= 0L) continue
+            if (fg <= 0L || stat.lastTimeUsed < startOfDay) continue
             aggregated[stat.packageName] = (aggregated[stat.packageName] ?: 0L) + fg
             val prevLast = lastUsedMap[stat.packageName] ?: 0L
             if (stat.lastTimeUsed > prevLast) {

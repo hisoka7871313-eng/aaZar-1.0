@@ -47,13 +47,17 @@ class AaZarAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
-        scheduledScanRunnable?.let { mainHandler.removeCallbacks(it) }
+        isCancelled.set(true)
+        scheduledScanRunnable = null
+        mainHandler.removeCallbacksAndMessages(null)
         AccessibilityBridge.detach()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        scheduledScanRunnable?.let { mainHandler.removeCallbacks(it) }
+        isCancelled.set(true)
+        scheduledScanRunnable = null
+        mainHandler.removeCallbacksAndMessages(null)
         AccessibilityBridge.detach()
         super.onDestroy()
     }

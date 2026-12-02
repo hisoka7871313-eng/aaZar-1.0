@@ -52,6 +52,11 @@ import com.example.data.ai.AiUserContext
 import com.example.data.ai.AssistantAction
 import com.example.data.ai.ChatTurn
 import com.example.data.ai.GeminiChatService
+import com.example.data.cloud.AaZarCloudRepository
+import com.example.data.cloud.AssistantTone
+import com.example.data.cloud.MemoryCategory
+import com.example.data.cloud.MemoryFact
+import com.example.data.cloud.UserPersonalizationProfile
 import com.example.data.local.PrivacyPreferencesRepository
 import com.example.notifications.NotificationBridge
 import com.example.screencapture.ScreenCaptureBridge
@@ -62,6 +67,8 @@ import com.example.system.PermissionChecker
 import com.example.voice.AudioNoiseSpeechFilter
 import com.example.voice.WakeWordBridge
 import com.example.voice.WakeWordForegroundService
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -69,10 +76,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import android.view.animation.AccelerateDecelerateInterpolator
 import java.util.Locale
 import java.util.UUID
@@ -92,7 +102,14 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val geminiChatService by lazy { GeminiChatService() }
+    private val cloudRepository by lazy { AaZarCloudRepository(applicationContext) }
     private val chatHistory = mutableListOf<ChatTurn>()
+
+    @Volatile
+    private var cachedProfile: UserPersonalizationProfile? = null
+
+    @Volatile
+    private var cachedMemories: List<MemoryFact> = emptyList()
 
     private var rootContainer: LinearLayout? = null
     private var menuPanel: LinearLayout? = null
@@ -129,6 +146,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
     override fun onCreate() {
         super.onCreate()
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         textToSpeech = TextToSpeech(applicationContext, this)
         serviceScope.launch {
             OverlayStateBridge.statusLabel.collect { label ->
@@ -146,6 +164,18 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         serviceScope.launch {
             OverlayStateBridge.visualEffects.collect { effect ->
                 handleVisualEffect(effect)
+            }
+        }
+        Firebase.auth.currentUser?.uid?.let { uid ->
+            serviceScope.launch {
+                cloudRepository.observeProfile(uid)
+                    .catch { emit(null) }
+                    .collectLatest { profile -> cachedProfile = profile }
+            }
+            serviceScope.launch {
+                cloudRepository.observeMemories(uid)
+                    .catch { emit(emptyList()) }
+                    .collectLatest { memories -> cachedMemories = memories }
             }
         }
     }
@@ -176,19 +206,37 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
         ensureChannel()
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val micGranted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            val fgsType = if (micGranted) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val micGranted = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                val fgsType = if (micGranted) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                }
+                startForeground(NOTIFICATION_ID, notification, fgsType)
             } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                startForeground(NOTIFICATION_ID, notification)
             }
-            startForeground(NOTIFICATION_ID, notification, fgsType)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        } catch (e: SecurityException) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                runCatching {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    )
+                }.onFailure {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+            } else {
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
 
         if (rootContainer == null) {
@@ -198,7 +246,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         }
         OverlayStateBridge.setOverlayActive(true)
         OverlayStateBridge.updateStatus("Bereit")
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -237,7 +285,9 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun attachFloatingView() {
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        if (!::windowManager.isInitialized) {
+            windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        }
 
         val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -736,13 +786,27 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                     ScreenCaptureBridge.capturedBitmap.value
                 } else null
                 NotificationBridge.refreshNow()
+                val currentUser = Firebase.auth.currentUser
+                val sortedMemories = cachedMemories.sortedWith(
+                    compareByDescending<MemoryFact> { it.pinned }.thenByDescending { it.importance }
+                )
+                val (healthSummary, installedHint) = withContext(Dispatchers.IO) {
+                    val health = DeviceActionExecutor.getDeviceHealthSummary(this@FloatingAssistantService)
+                    val appsHint = PermissionChecker.queryLaunchableApps(this@FloatingAssistantService)
+                        .take(16).joinToString(", ") { it.label }
+                    health to appsHint
+                }
                 val userContext = AiUserContext(
+                    userDisplayName = cachedProfile?.displayName?.takeIf { it.isNotBlank() }
+                        ?: currentUser?.displayName.orEmpty(),
+                    assistantTone = cachedProfile?.resolvedTone ?: AssistantTone.FREUNDLICH_SCHLAU,
+                    customInstructions = cachedProfile?.customInstructions.orEmpty(),
+                    memories = sortedMemories,
                     recentChatHistory = chatHistory.takeLast(8),
                     activeScreenSummary = screenSummary,
                     liveScreenBitmap = liveBitmap,
-                    deviceHealthSummary = DeviceActionExecutor.getDeviceHealthSummary(this@FloatingAssistantService),
-                    installedAppsHint = PermissionChecker.queryLaunchableApps(this@FloatingAssistantService)
-                        .take(16).joinToString(", ") { it.label },
+                    deviceHealthSummary = healthSummary,
+                    installedAppsHint = installedHint,
                     activeNotificationsHint = NotificationBridge.summarizeNotifications()
                 )
 
@@ -751,6 +815,19 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                     activeScreenSummary = screenSummary,
                     userContext = userContext
                 )
+
+                if (currentUser != null) {
+                    serviceScope.launch {
+                        cloudRepository.saveChatMessage(isUser = true, text = prompt)
+                        interpretation.rememberedFact?.takeIf { it.isNotBlank() }?.let { fact ->
+                            cloudRepository.addMemoryFact(
+                                content = fact,
+                                category = MemoryCategory.fromRaw(interpretation.rememberedCategory),
+                                importance = 4
+                            )
+                        }
+                    }
+                }
 
                 val thoughtLine = interpretation.thoughtSummary?.let { "Gedankengang: $it\n" }.orEmpty()
                 val proposed = interpretation.proposedAction
@@ -761,8 +838,16 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                     confirmSummaryView?.text = "Bestätigung nötig: ${proposed.label}\n$reason"
                     confirmContainer?.visibility = View.VISIBLE
 
-                    chatHistory.add(ChatTurn(isUser = true, text = prompt))
-                    chatHistory.add(ChatTurn(isUser = false, text = interpretation.assistantReply))
+                    appendInlineHistory(prompt, interpretation.assistantReply)
+                    if (currentUser != null) {
+                        serviceScope.launch {
+                            cloudRepository.saveChatMessage(
+                                isUser = false,
+                                text = interpretation.assistantReply,
+                                thoughtSummary = interpretation.thoughtSummary
+                            )
+                        }
+                    }
                     showResponseText("${thoughtLine}aaZar: ${interpretation.assistantReply}")
                     speakIfReady(interpretation.assistantReply)
                     OverlayStateBridge.updateStatus("Bestätigung nötig")
@@ -771,24 +856,44 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
                 if (proposed !is AssistantAction.AnswerOnly) {
                     val outcome = executeSafeOverlayAction(proposed)
-                    chatHistory.add(ChatTurn(isUser = true, text = prompt))
-                    chatHistory.add(ChatTurn(isUser = false, text = interpretation.assistantReply))
+                    appendInlineHistory(prompt, interpretation.assistantReply)
+                    if (currentUser != null) {
+                        serviceScope.launch {
+                            cloudRepository.saveChatMessage(
+                                isUser = false,
+                                text = interpretation.assistantReply,
+                                thoughtSummary = interpretation.thoughtSummary
+                            )
+                        }
+                    }
                     showResponseText("${thoughtLine}aaZar: ${interpretation.assistantReply}\nStatus: $outcome")
                     speakIfReady(interpretation.assistantReply)
                     OverlayStateBridge.updateStatus("Bereit")
                     return@launch
                 }
 
-                var latestReply = ""
+                var latestRawReply = ""
                 geminiChatService.streamChat(chatHistory, prompt, userContext).collect { partial ->
+                    latestRawReply = partial
                     val (cleaned, _) = GeminiChatService.extractMemoryTag(partial)
-                    latestReply = cleaned
                     showResponseText("${thoughtLine}aaZar: $cleaned")
                 }
-                if (latestReply.isNotBlank()) {
-                    chatHistory.add(ChatTurn(isUser = true, text = prompt))
-                    chatHistory.add(ChatTurn(isUser = false, text = latestReply))
-                    speakIfReady(latestReply)
+                val (cleanReply, extractedMem) = GeminiChatService.extractMemoryTag(latestRawReply)
+                if (cleanReply.isNotBlank()) {
+                    appendInlineHistory(prompt, cleanReply)
+                    if (currentUser != null) {
+                        serviceScope.launch {
+                            cloudRepository.saveChatMessage(isUser = false, text = cleanReply)
+                            extractedMem?.let { (catRaw, fact) ->
+                                cloudRepository.addMemoryFact(
+                                    content = fact,
+                                    category = MemoryCategory.fromRaw(catRaw),
+                                    importance = 4
+                                )
+                            }
+                        }
+                    }
+                    speakIfReady(cleanReply)
                     OverlayStateBridge.updateStatus("Bereit")
                 } else {
                     showResponseText("Keine Antwort von Gemini erhalten.")
@@ -941,13 +1046,17 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             }
             is AssistantAction.ShowStatistics -> {
                 NotificationBridge.refreshNow()
-                val appsCount = PermissionChecker.queryLaunchableApps(this).size
-                val stats = AppUsageStatsProvider.collectSummary(
-                    context = this,
-                    totalAaZarCommandsCount = chatHistory.size,
-                    installedAppsCount = appsCount,
-                    activeNotificationsCount = NotificationBridge.activeNotifications.value.size
-                )
+                val notifCount = NotificationBridge.activeNotifications.value.size
+                val historyCount = chatHistory.size
+                val stats = withContext(Dispatchers.IO) {
+                    val appsCount = PermissionChecker.queryLaunchableApps(this@FloatingAssistantService).size
+                    AppUsageStatsProvider.collectSummary(
+                        context = this@FloatingAssistantService,
+                        totalAaZarCommandsCount = historyCount,
+                        installedAppsCount = appsCount,
+                        activeNotificationsCount = notifCount
+                    )
+                }
                 stats.toGermanSummary()
             }
             is AssistantAction.ShowDeviceHealth -> DeviceActionExecutor.getDeviceHealthSummary(this)
@@ -960,7 +1069,20 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             is AssistantAction.OpenWebSearch -> DeviceActionExecutor.openWebSearch(this, action.queryOrUrl, action.platform)
             is AssistantAction.CopyToClipboard -> DeviceActionExecutor.copyToClipboard(this, action.text)
             is AssistantAction.PrepareDial -> DeviceActionExecutor.prepareDial(this, action.phoneNumber)
-            is AssistantAction.SaveMemory -> "Merker: „${action.content}“ (im Vollbild-Chat dauerhaft in Cloud gesichert)"
+            is AssistantAction.SaveMemory -> {
+                if (Firebase.auth.currentUser != null) {
+                    cloudRepository.addMemoryFact(
+                        content = action.content,
+                        category = MemoryCategory.fromRaw(action.category),
+                        importance = 4
+                    ).fold(
+                        onSuccess = { "Dauerhaft gemerkt: „${action.content}“." },
+                        onFailure = { "Erinnerung konnte nicht gespeichert werden: ${it.localizedMessage}" }
+                    )
+                } else {
+                    "Bitte zuerst mit Google anmelden, um Erinnerungen in der Cloud zu speichern."
+                }
+            }
             is AssistantAction.WaitMillis -> {
                 delay(action.durationMs)
                 "Kurz gewartet (${action.durationMs}ms)."
@@ -1008,6 +1130,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         }
 
         stopInlineMic()
+        WakeWordBridge.setPausedByPrimaryMic(true)
         runCatching { textToSpeech?.stop() }
         noiseFilter.setFilterLevel(WakeWordBridge.noiseFilterLevel.value)
         noiseFilter.resetSession()
@@ -1032,18 +1155,22 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             override fun onEndOfSpeech() {}
 
             override fun onError(error: Int) {
+                releaseInlineRecognizer()
                 isListening = false
+                WakeWordBridge.setPausedByPrimaryMic(false)
                 micButtonView?.text = "Mikrofon"
                 OverlayStateBridge.updateStatus("Bereit")
                 showResponseText("Keine Sprache erkannt (Code $error). Bitte erneut versuchen.")
             }
 
             override fun onResults(results: Bundle?) {
-                isListening = false
-                micButtonView?.text = "Mikrofon"
                 val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()?.trim().orEmpty()
                 val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+                releaseInlineRecognizer()
+                isListening = false
+                WakeWordBridge.setPausedByPrimaryMic(false)
+                micButtonView?.text = "Mikrofon"
                 if (spoken.isNotBlank() && noiseFilter.acceptFinalUtterance(spoken, confidences)) {
                     sendInlineGeminiMessage(spoken)
                 } else if (spoken.isNotBlank()) {
@@ -1072,7 +1199,9 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1400L)
         }
         runCatching { sr.startListening(intent) }.onFailure { err ->
+            releaseInlineRecognizer()
             isListening = false
+            WakeWordBridge.setPausedByPrimaryMic(false)
             micButtonView?.text = "Mikrofon"
             OverlayStateBridge.updateStatus("Fehler")
             showResponseText("Mikrofon-Start fehlgeschlagen: ${err.localizedMessage}")
@@ -1081,12 +1210,25 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
     private fun stopInlineMic() {
         isListening = false
+        WakeWordBridge.setPausedByPrimaryMic(false)
         micButtonView?.text = "Mikrofon"
+        releaseInlineRecognizer()
+    }
+
+    private fun releaseInlineRecognizer() {
         speechRecognizer?.let {
             runCatching { it.cancel() }
             runCatching { it.destroy() }
         }
         speechRecognizer = null
+    }
+
+    private fun appendInlineHistory(userPrompt: String, assistantReply: String) {
+        chatHistory.add(ChatTurn(isUser = true, text = userPrompt))
+        chatHistory.add(ChatTurn(isUser = false, text = assistantReply))
+        while (chatHistory.size > 30) {
+            chatHistory.removeAt(0)
+        }
     }
 
     private fun executeEmergencyStop() {

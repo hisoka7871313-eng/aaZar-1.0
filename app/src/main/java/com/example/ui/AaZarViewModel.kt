@@ -55,6 +55,7 @@ import com.example.voice.WakeWordBridge
 import com.example.voice.WakeWordForegroundService
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -158,7 +159,7 @@ class AaZarViewModel(
     }
 
     private val _permissions = MutableStateFlow(PermissionChecker.snapshot(appContext))
-    private val _supportedApps = MutableStateFlow(PermissionChecker.queryLaunchableApps(appContext))
+    private val _supportedApps = MutableStateFlow<List<SupportedAppInfo>>(emptyList())
     private val _isProcessingCommand = MutableStateFlow(false)
     private val _latestInterpretation = MutableStateFlow<AiInterpretationResult?>(null)
     private val _commandErrorMessage = MutableStateFlow<String?>(null)
@@ -174,6 +175,7 @@ class AaZarViewModel(
     private var activeCommandJob: Job? = null
     private var activeChatJob: Job? = null
     private var activeScreenJob: Job? = null
+    private var refreshStatusJob: Job? = null
 
     private fun rethrowIfPureCancellation(error: Throwable) {
         val hasFirestoreCause = generateSequence(error) { it.cause }
@@ -365,7 +367,6 @@ class AaZarViewModel(
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = AaZarDashboardState(
             permissions = PermissionChecker.snapshot(appContext),
-            supportedApps = PermissionChecker.queryLaunchableApps(appContext),
             currentUserId = currentUserId,
             currentUserEmail = currentUserEmail,
             userProfile = UserPersonalizationProfile(
@@ -406,12 +407,15 @@ class AaZarViewModel(
         }
     }
 
-    private fun buildAiUserContext(activeScreenSummary: String?): AiUserContext {
+    private suspend fun buildAiUserContext(activeScreenSummary: String?): AiUserContext {
         val snapshot = uiState.value
         val allowScreen = snapshot.settings.allowScreenContextAnalysis
         val sortedMemories = snapshot.memories.sortedWith(
             compareByDescending<MemoryFact> { it.pinned }.thenByDescending { it.importance }
         )
+        val healthSummary = withContext(Dispatchers.IO) {
+            DeviceActionExecutor.getDeviceHealthSummary(appContext)
+        }
         return AiUserContext(
             userDisplayName = snapshot.userProfile.displayName.ifBlank {
                 currentUserDisplayName.orEmpty()
@@ -424,7 +428,7 @@ class AaZarViewModel(
             },
             activeScreenSummary = if (allowScreen) activeScreenSummary else null,
             liveScreenBitmap = if (allowScreen) ScreenCaptureBridge.capturedBitmap.value else null,
-            deviceHealthSummary = DeviceActionExecutor.getDeviceHealthSummary(appContext),
+            deviceHealthSummary = healthSummary,
             installedAppsHint = snapshot.supportedApps.take(18).joinToString(", ") { it.label },
             activeNotificationsHint = if (snapshot.permissions.notificationListenerEnabled) {
                 NotificationBridge.summarizeNotifications()
@@ -558,15 +562,30 @@ class AaZarViewModel(
 
     fun refreshSystemStatus() {
         _permissions.value = PermissionChecker.snapshot(appContext)
-        val apps = PermissionChecker.queryLaunchableApps(appContext)
-        _supportedApps.value = apps
         NotificationBridge.refreshNow()
-        _deviceStats.value = AppUsageStatsProvider.collectSummary(
-            context = appContext,
-            totalAaZarCommandsCount = uiState.value.history.size,
-            installedAppsCount = apps.size,
-            activeNotificationsCount = NotificationBridge.activeNotifications.value.size
-        )
+        refreshStatusJob?.cancel()
+        refreshStatusJob = viewModelScope.launch {
+            refreshSystemStatsInternal()
+        }
+    }
+
+    private suspend fun refreshSystemStatsInternal() {
+        _permissions.value = PermissionChecker.snapshot(appContext)
+        NotificationBridge.refreshNow()
+        val historyCount = uiState.value.history.size
+        val notifCount = NotificationBridge.activeNotifications.value.size
+        val (apps, stats) = withContext(Dispatchers.IO) {
+            val loadedApps = PermissionChecker.queryLaunchableApps(appContext)
+            val collectedStats = AppUsageStatsProvider.collectSummary(
+                context = appContext,
+                totalAaZarCommandsCount = historyCount,
+                installedAppsCount = loadedApps.size,
+                activeNotificationsCount = notifCount
+            )
+            loadedApps to collectedStats
+        }
+        _supportedApps.value = apps
+        _deviceStats.value = stats
     }
 
     fun checkNotificationsNow() {
@@ -628,8 +647,10 @@ class AaZarViewModel(
         OverlayStateBridge.updateStatus("aaZar denkt…")
 
         activeChatJob = viewModelScope.launch {
-            cloudRepository.saveChatMessage(isUser = true, text = trimmed).onFailure { err ->
-                _cloudError.value = "Nachricht konnte nicht synchronisiert werden: ${err.localizedMessage}"
+            viewModelScope.launch {
+                cloudRepository.saveChatMessage(isUser = true, text = trimmed).onFailure { err ->
+                    _cloudError.value = "Nachricht konnte nicht synchronisiert werden: ${err.localizedMessage}"
+                }
             }
 
             var latestRaw = ""
@@ -647,14 +668,16 @@ class AaZarViewModel(
                 val (cleanReply, extractedMemory) = GeminiChatService.extractMemoryTag(latestRaw)
                 if (cleanReply.isNotBlank()) {
                     _chatState.value = ChatUiState.Idle
-                    cloudRepository.saveChatMessage(isUser = false, text = cleanReply)
-                    if (extractedMemory != null) {
-                        val cat = MemoryCategory.fromRaw(extractedMemory.first)
-                        cloudRepository.addMemoryFact(
-                            content = extractedMemory.second,
-                            category = cat,
-                            importance = 4
-                        )
+                    viewModelScope.launch {
+                        cloudRepository.saveChatMessage(isUser = false, text = cleanReply)
+                        if (extractedMemory != null) {
+                            val cat = MemoryCategory.fromRaw(extractedMemory.first)
+                            cloudRepository.addMemoryFact(
+                                content = extractedMemory.second,
+                                category = cat,
+                                importance = 4
+                            )
+                        }
                     }
                     if (uiState.value.settings.ttsResponsesEnabled) {
                         voiceController.speak(cleanReply)
@@ -718,20 +741,22 @@ class AaZarViewModel(
                 )
                 _latestInterpretation.value = interpretation
 
-                cloudRepository.saveChatMessage(isUser = true, text = trimmed)
-                cloudRepository.saveChatMessage(
-                    isUser = false,
-                    text = interpretation.assistantReply,
-                    thoughtSummary = interpretation.thoughtSummary
-                )
-
-                val autoFact = interpretation.rememberedFact?.takeIf { it.isNotBlank() }
-                if (autoFact != null) {
-                    cloudRepository.addMemoryFact(
-                        content = autoFact,
-                        category = MemoryCategory.fromRaw(interpretation.rememberedCategory),
-                        importance = 4
+                viewModelScope.launch {
+                    cloudRepository.saveChatMessage(isUser = true, text = trimmed)
+                    cloudRepository.saveChatMessage(
+                        isUser = false,
+                        text = interpretation.assistantReply,
+                        thoughtSummary = interpretation.thoughtSummary
                     )
+
+                    val autoFact = interpretation.rememberedFact?.takeIf { it.isNotBlank() }
+                    if (autoFact != null) {
+                        cloudRepository.addMemoryFact(
+                            content = autoFact,
+                            category = MemoryCategory.fromRaw(interpretation.rememberedCategory),
+                            importance = 4
+                        )
+                    }
                 }
 
                 if (uiState.value.settings.ttsResponsesEnabled) {
@@ -941,6 +966,8 @@ class AaZarViewModel(
                 } else {
                     if (!OverlayStateBridge.isOverlayActive.value && _permissions.value.overlayGranted) {
                         FloatingAssistantService.start(appContext, uiState.value.settings.floatingDotSizeDp)
+                        preferencesRepository.setFloatingDotEnabled(true)
+                        delay(320)
                     }
                     val match = AccessibilityBridge.highlightTextOnScreen(action.targetText)
                     if (match != null) {
@@ -1007,7 +1034,7 @@ class AaZarViewModel(
                 summary
             }
             is AssistantAction.ShowStatistics -> {
-                refreshSystemStatus()
+                refreshSystemStatsInternal()
                 val summary = _deviceStats.value.toGermanSummary()
                 if (uiState.value.settings.ttsResponsesEnabled) {
                     voiceController.speak(summary)
@@ -1089,15 +1116,18 @@ class AaZarViewModel(
         }
         viewModelScope.launch {
             runCatching {
-                val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    val source = ImageDecoder.createSource(appContext.contentResolver, uri)
-                    ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
-                        decoder.isMutableRequired = false
+                withContext(Dispatchers.IO) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val source = ImageDecoder.createSource(appContext.contentResolver, uri)
+                        ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                            decoder.isMutableRequired = false
+                        }
+                    } else {
+                        @Suppress("DEPRECATION")
+                        MediaStore.Images.Media.getBitmap(appContext.contentResolver, uri)
                     }
-                } else {
-                    @Suppress("DEPRECATION")
-                    MediaStore.Images.Media.getBitmap(appContext.contentResolver, uri)
                 }
+            }.onSuccess { bitmap ->
                 ScreenCaptureBridge.deliverBitmap(bitmap)
             }.onFailure { err ->
                 ScreenCaptureBridge.reportError("Bild konnte nicht geladen werden: ${err.localizedMessage}")
