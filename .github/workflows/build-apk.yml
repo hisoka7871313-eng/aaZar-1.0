@@ -170,16 +170,22 @@ jobs:
               echo "::error::debug.keystore.base64 konnte nicht dekodiert werden."
               exit 1
             fi
+          elif [ ! -f debug.keystore ] && [ -f .github/aazar-debug-signing.b64 ]; then
+            if ! tr -d '\r\n ' < .github/aazar-debug-signing.b64 | base64 -d > debug.keystore; then
+              rm -f debug.keystore
+              echo "::error::.github/aazar-debug-signing.b64 konnte nicht dekodiert werden."
+              exit 1
+            fi
           fi
           if [ ! -s debug.keystore ]; then
-            echo "::error::debug.keystore.base64 fehlt im Repo und DEBUG_KEYSTORE_BASE64 Secret ist nicht gesetzt! Ohne diesen Keystore schlaegt Google Sign-In fehl."
+            echo "::error::Signaturdatei fehlt im Repo und DEBUG_KEYSTORE_BASE64 Secret ist nicht gesetzt! Ohne diesen Keystore schlaegt Google Sign-In fehl."
             {
               echo "### Fehlender Debug-Keystore"
-              echo "Bitte stelle sicher, dass die Datei \`debug.keystore.base64\` aus AI Studio mit nach GitHub gepusht wurde (oder lege das GitHub Secret \`DEBUG_KEYSTORE_BASE64\` an)."
+              echo "Bitte stelle sicher, dass \`.github/aazar-debug-signing.b64\` oder \`debug.keystore.base64\` mit nach GitHub gepusht wurde (oder lege das GitHub Secret \`DEBUG_KEYSTORE_BASE64\` an)."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          DBG_SHA1=$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -i "SHA1:" | head -n 1 || true)
+          DBG_SHA1=$(LC_ALL=C keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -iE "SHA1:|SHA-1:" | head -n 1 || true)
           echo "Debug Keystore $DBG_SHA1"
           if ! echo "$DBG_SHA1" | grep -iq "7A:81:27:24:05:97:4A:97:B6:85:BC:05:E8:08:B6:11:98:4D:6C:A3"; then
             echo "::error::Debug-Keystore SHA-1 ($DBG_SHA1) stimmt nicht mit Firebase (7A:81:27:24:05:97:4A:97:B6:85:BC:05:E8:08:B6:11:98:4D:6C:A3) ueberein!"
@@ -187,7 +193,7 @@ jobs:
               echo "### Keystore SHA-1 stimmt nicht ueberein"
               echo "Erwartet: \`7A:81:27:24:05:97:4A:97:B6:85:BC:05:E8:08:B6:11:98:4D:6C:A3\`"
               echo "Gefunden: \`$DBG_SHA1\`"
-              echo "Bitte pushe die originale \`debug.keystore.base64\` aus AI Studio."
+              echo "Bitte pushe die originale \`.github/aazar-debug-signing.b64\` bzw. \`debug.keystore.base64\` aus AI Studio."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
